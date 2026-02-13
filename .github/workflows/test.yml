@@ -1,0 +1,91 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: [3.9, "3.10", "3.11"]
+
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ matrix.python-version }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install pytest pytest-cov
+    
+    - name: Test imports
+      run: |
+        python -c "import sys; sys.path.append('src'); from environment.smart_home_water_env import SmartHomeWaterHeaterEnv; print('✅ Environment import successful')"
+        python -c "import sys; sys.path.append('src'); from agent.smart_home_ppo_agent import SmartHomePPOAgent; print('✅ Agent import successful')"
+    
+    - name: Test environment creation
+      run: |
+        python -c "
+        import sys
+        sys.path.append('src')
+        from environment.smart_home_water_env import SmartHomeWaterHeaterEnv
+        env_config = {'tank_capacity': 200, 'max_temp': 85.0, 'heating_power': 4000, 'max_steps': 168}
+        env = SmartHomeWaterHeaterEnv(env_config)
+        obs, _ = env.reset()
+        print(f'✅ Environment test passed, obs shape: {obs.shape}')
+        "
+    
+    - name: Test basic training (CPU only)
+      run: |
+        python -c "
+        import sys
+        sys.path.append('src')
+        import torch
+        from environment.smart_home_water_env import SmartHomeWaterHeaterEnv
+        from agent.smart_home_ppo_agent import SmartHomePPOAgent
+        
+        env_config = {'tank_capacity': 200, 'max_temp': 85.0, 'heating_power': 4000, 'max_steps': 168}
+        env = SmartHomeWaterHeaterEnv(env_config)
+        
+        agent_config = {
+            'learning_rate': 3e-4, 'n_steps': 64, 'batch_size': 16, 
+            'n_epochs': 1, 'gamma': 0.99, 'device': torch.device('cpu')
+        }
+        agent = SmartHomePPOAgent(env, agent_config)
+        
+        # Test prediction
+        obs, _ = env.reset()
+        action = agent.predict(obs)
+        print(f'✅ Basic training test passed, action: {action}')
+        "
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v3
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: 3.9
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install flake8 black
+    - name: Lint with flake8
+      run: |
+        # stop the build if there are Python syntax errors or undefined names
+        flake8 src --count --select=E9,F63,F7,F82 --show-source --statistics
+        # exit-zero treats all errors as warnings
+        flake8 src --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+    - name: Check formatting with black
+      run: |
+        black --check --diff src

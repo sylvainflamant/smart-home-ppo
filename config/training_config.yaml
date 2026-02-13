@@ -1,0 +1,26 @@
+# PPO Water Heater Training Configuration
+
+environment:
+  tank_capacity: 200          # Tank capacity in liters
+  max_temp: 80.0             # Maximum water temperature (°C)
+  min_temp: 40.0             # Minimum comfort temperature (°C)
+  ambient_temp: 20.0         # Ambient temperature (°C)
+  heating_power: 4000        # Heater power in Watts
+  heat_loss_coeff: 0.02      # Heat loss coefficient per hour
+  max_steps: 168             # Episode length (hours) - 1 week
+
+agent:
+  learning_rate: 3e-4        # PPO learning rate
+  n_steps: 2048              # Steps per rollout
+  batch_size: 64             # Batch size for training
+  n_epochs: 10               # Number of epochs per update
+  gamma: 0.99                # Discount factor
+  gae_lambda: 0.95           # GAE lambda parameter
+  clip_range: 0.2            # PPO clipping parameter
+  ent_coef: 0.01             # Entropy coefficient
+  vf_coef: 0.5               # Value function coefficient
+
+training:
+  total_timesteps: 100000    # Total training timesteps
+  eval_freq: 10000           # Evaluation frequency
+  save_freq: 20000           # Model save frequency
