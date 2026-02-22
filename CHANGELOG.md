@@ -2,6 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.0] - 2026-02-21
+
+### Added
+- **Day-Replay Algorithm with Cold Shower Prioritization:**
+  - Replay days with cold events exactly N times (or 2N for cold showers)
+  - Cold shower events receive 2× replay count due to higher comfort priority
+  - Full snapshot save/restore at day boundaries for deterministic replays
+  - Replay histogram tracking and metrics reporting
+
+- **Worst Shortfall Trace Capture:**
+  - 32-deep circular buffers capture past 24 hours of key metrics
+  - Trigger: washer cold start with shortfall > 2°C exceeding previous worst
+  - Captured metrics: top temp, heating, showers, appliance events, hour/vacation
+  - 5-panel trace plot generated at end of training showing worst-case scenario
+
+- **Non-Smart Tank State Snapshots:**
+  - Non-smart tank now maintains snapshots during day-replay mode
+  - Ensures fair comparison with smart tank during replays
+  - Tank state restored at start of each replay pass
+
+- **Shower Cooldown Extension:**
+  - Increased second shower cooldown from 4 hours to 6 hours
+  - First shower of day has no cooldown restriction
+
+### Changed
+- Improved training efficiency with targeted replay on high-priority cold events
+- Enhanced evaluation with worst-case scenario visualization
+
+### Technical
+- `cold_shower_today` flag tracks shower-specific cold events
+- `_effective_n_repeats` computed dynamically based on event type
+- Circular buffers updated every first-pass step during evaluation
+- Non-smart tank snapshot mechanism mirrors smart tank design
+
 ## [1.12] - 2026-02-10
 
 ### Changed
