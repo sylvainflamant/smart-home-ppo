@@ -1337,7 +1337,7 @@ if __name__ == "__main__":
             base_env,
             policy_kwargs=policy_kwargs,
             learning_rate=learning_rate,
-            n_steps=1536,
+            n_steps=192,
             batch_size=64,
             n_epochs=10,
             gamma=0.99,
