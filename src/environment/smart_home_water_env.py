@@ -782,23 +782,23 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.steps_since_ppo_update = 0
         
         # PPO-Update-Granularity Replay state
+        # Persistent cold event state (preserved across episode resets for PPO rollout checking)
+        # Always initialize - used by callback even when replay_mode is False
+        if self._first_reset or not hasattr(self, 'ppo_update_count'):
+            self.ppo_update_count = 0  # Total number of PPO updates (not including repeats)
+            self.ppo_snapshot = None  # Saved state at PPO update boundary (every 256 steps)
+            # Metrics for tracking replay effectiveness
+            self.total_cold_event_cycles = 0  # Total cycles with cold events
+            self.solved_cold_event_cycles = 0  # Cycles where cold event was fixed after replay
+            self.total_repeats_for_cold_events = 0  # Total repeats across all cold events
+            self.repeats_per_cold_event = []  # Track repeats for each cold event individually
+            self.cold_event_in_ppo_rollout = False  # Whether a cold event occurred in current PPO rollout
+            self.cold_shower_in_ppo_rollout = False  # Whether cold event was a shower
+            self.washer_cold_event_in_ppo_rollout = False  # Whether cold event was a washer
+            self.dishwasher_cold_event_in_ppo_rollout = False  # Whether cold event was a dishwasher
+            self.cold_shower_temp_shortfall_rollout = 0.0  # Temperature shortfall for cold shower
+        
         if self.replay_mode:
-            # Only initialize on first reset - these persist across episodes
-            if self._first_reset or not hasattr(self, 'ppo_update_count'):
-                self.ppo_update_count = 0  # Total number of PPO updates (not including repeats)
-                self.ppo_snapshot = None  # Saved state at PPO update boundary (every 256 steps)
-                # Metrics for tracking replay effectiveness
-                self.total_cold_event_cycles = 0  # Total cycles with cold events
-                self.solved_cold_event_cycles = 0  # Cycles where cold event was fixed after replay
-                self.total_repeats_for_cold_events = 0  # Total repeats across all cold events
-                self.repeats_per_cold_event = []  # Track repeats for each cold event individually
-                # Persistent cold event state (preserved across episode resets for PPO rollout checking)
-                self.cold_event_in_ppo_rollout = False  # Whether a cold event occurred in current PPO rollout
-                self.cold_shower_in_ppo_rollout = False  # Whether cold event was a shower
-                self.washer_cold_event_in_ppo_rollout = False  # Whether cold event was a washer
-                self.dishwasher_cold_event_in_ppo_rollout = False  # Whether cold event was a dishwasher
-                self.cold_shower_temp_shortfall_rollout = 0.0  # Temperature shortfall for cold shower
-            
             # Reset per-episode replay state (keep ppo_snapshot across resets for replay)
             self.cold_event_in_ppo_cycle = False  # Whether a cold event occurred in current PPO cycle
             self.cold_shower_in_ppo_cycle = False  # Whether cold event was a shower
@@ -2386,7 +2386,8 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         
         # PPO-REPLAY: Detect cold events during the PPO cycle
         # Track cold events for the current 256-step PPO cycle
-        if self.replay_mode and not self.vacation_mode:
+        # Always run detection (not just when replay_mode) so callback can check persistent state
+        if not self.vacation_mode:
             # Check showers for cold events
             for event in shower_events:
                 if event.get('actual_temp', 999) < event.get('desired_temp', 0):
@@ -2398,10 +2399,10 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                     self.cold_event_in_ppo_rollout = True
                     self.cold_shower_in_ppo_rollout = True
                     self.cold_shower_temp_shortfall_rollout = self.cold_shower_temp_shortfall
-                    print(f"[COLD SHOWER DETECTED] Hour={self.hour_of_day}, Shortfall={self.cold_shower_temp_shortfall:.2f}°C, in_replay={self.in_replay}", flush=True)
-                    # Print debug output immediately during replay (not after)
-                    if self.in_replay:
-                        print(f"COLD SHOWER REPEAT: Iter={self.ppo_update_count}, Hour={self.hour_of_day}, Repeat={self.replay_repeat_count}, TempShortfall={self.cold_shower_temp_shortfall:.2f}°C", flush=True)
+                    if self.replay_mode:
+                        print(f"[COLD SHOWER DETECTED] Hour={self.hour_of_day}, Shortfall={self.cold_shower_temp_shortfall:.2f}°C, in_replay={self.in_replay}", flush=True)
+                        if self.in_replay:
+                            print(f"COLD SHOWER REPEAT: Iter={self.ppo_update_count}, Hour={self.hour_of_day}, Repeat={self.replay_repeat_count}, TempShortfall={self.cold_shower_temp_shortfall:.2f}°C", flush=True)
             # Check washer start for cold water (< 54°C)
             if washer_started_this_step:
                 if washer_water_temp_at_start < 54.0:
