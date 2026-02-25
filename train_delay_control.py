@@ -281,7 +281,7 @@ class ProgressReportCallback(BaseCallback):
     All metrics captured during training steps (no separate evaluation)."""
     
     def __init__(self, num_iterations, short_report_interval=10, long_report_interval=50,
-                 steps_per_iteration=192, checkpoint_interval=1000,
+                 steps_per_iteration=168, checkpoint_interval=1000,
                  thr_normal=50.0, thr_vacation=20.0, base_lr=0.0003,
                  n_repeats=0, verbose=0):
         super().__init__(verbose)
@@ -1399,7 +1399,7 @@ if __name__ == "__main__":
             base_env,
             policy_kwargs=policy_kwargs,
             learning_rate=learning_rate,
-            n_steps=192,
+            n_steps=168,
             batch_size=64,
             n_epochs=10,
             gamma=0.99,
@@ -1415,7 +1415,7 @@ if __name__ == "__main__":
         num_iterations=num_iterations,
         short_report_interval=short_report,
         long_report_interval=long_report,
-        steps_per_iteration=192,
+        steps_per_iteration=168,
         checkpoint_interval=1000,
         thr_normal=thr_normal,
         thr_vacation=thr_vacation,
