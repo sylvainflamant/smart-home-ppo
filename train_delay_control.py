@@ -973,7 +973,7 @@ class ProgressReportCallback(BaseCallback):
             self.total_repeats_done += 1
             
             # Print iteration with repeat info
-            top_temp = env.top_tank_temp if hasattr(env, 'top_tank_temp') else 0
+            top_temp = np.mean(env.layer_temps[-2:]) if hasattr(env, 'layer_temps') else 0
             print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat {self.current_repeat}, top temp {top_temp:.1f}°C", flush=True)
             
             # Don't increment iteration yet, don't merge metrics yet
@@ -994,7 +994,7 @@ class ProgressReportCallback(BaseCallback):
         self.steps_in_iteration = 0
         
         # Print iteration line for every PPO cycle (not just reports)
-        top_temp = env.top_tank_temp if hasattr(env, 'top_tank_temp') else 0
+        top_temp = np.mean(env.layer_temps[-2:]) if hasattr(env, 'layer_temps') else 0
         print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat 0, top temp {top_temp:.1f}°C", flush=True)
         
         # Update learning rate
