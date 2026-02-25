@@ -947,14 +947,17 @@ class ProgressReportCallback(BaseCallback):
         return True
 
     def _on_rollout_end(self) -> None:
-        """Called at the end of a PPO rollout (every 192 steps = 1 iteration).
+        """Called at the end of a PPO rollout (every 168 steps = 1 iteration).
         Handles PPO cycle repeats when cold events occur."""
         env = self.training_env.envs[0]
         while hasattr(env, 'env'):
             env = env.env
         
+        print(f"[DEBUG] _on_rollout_end called: iteration={self.iteration}, num_timesteps={self.num_timesteps}, n_repeats={self.n_repeats}", flush=True)
+        
         # Check if a cold event occurred in this PPO rollout (persistent state)
         cold_event = env.cold_event_in_ppo_rollout if hasattr(env, 'cold_event_in_ppo_rollout') else False
+        print(f"[DEBUG] cold_event={cold_event}, current_repeat={self.current_repeat}", flush=True)
         
         # If cold event and repeats enabled, replay this cycle
         if cold_event and self.n_repeats > 0 and self.current_repeat < self.n_repeats:
@@ -998,6 +1001,8 @@ class ProgressReportCallback(BaseCallback):
         # Increment iteration and merge metrics
         self.iteration += 1
         self.steps_in_iteration = 0
+        
+        print(f"[DEBUG] After increment: iteration={self.iteration}, num_iterations={self.num_iterations}", flush=True)
         
         # Print iteration line for every PPO cycle (not just reports)
         top_temp = np.mean(env.layer_temps[-2:]) if hasattr(env, 'layer_temps') else 0
