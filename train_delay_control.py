@@ -979,10 +979,6 @@ class ProgressReportCallback(BaseCallback):
             # Don't increment iteration yet, don't merge metrics yet
             # The iteration will be incremented after all repeats complete
             return
-            
-            # Don't increment iteration yet, don't merge metrics yet
-            # The iteration will be incremented after all repeats complete
-            return
         
         # No repeat needed or max repeats reached
         if self.current_repeat > 0:
