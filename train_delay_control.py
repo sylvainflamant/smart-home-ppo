@@ -1391,6 +1391,8 @@ if __name__ == "__main__":
     if pretrained_model_path:
         print("Loading pretrained PPO model...")
         model = PPO.load(pretrained_model_path, env=base_env, device='cpu')
+        # Override n_steps to match episode length (168 steps = 1 week)
+        model.n_steps = 168
         # Suppress SB3 verbose logger output
         model.verbose = 0
         model.set_logger(configure(folder=None, format_strings=[]))
