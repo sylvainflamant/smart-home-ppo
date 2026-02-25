@@ -1379,7 +1379,9 @@ if __name__ == "__main__":
         sys.exit(1)
     
     print("Creating training environment...")
-    base_env = SmartHomeWaterHeaterEnv()
+    # Enable replay mode when n_repeats > 0
+    replay_mode = (n_repeats > 0)
+    base_env = SmartHomeWaterHeaterEnv(config={'replay_mode': replay_mode, 'replay_n_repeats': n_repeats})
     
     if pretrained_model_path:
         print("Loading pretrained PPO model...")
