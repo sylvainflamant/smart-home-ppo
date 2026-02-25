@@ -310,6 +310,12 @@ class ProgressReportCallback(BaseCallback):
         
         # Long-interval accumulators (reset every long_report_interval)
         self._reset_long_accumulators()
+        
+        # PPO cycle repeat state
+        self.ppo_cycle_state = None  # Saved state for replay
+        self.current_repeat = 0  # Current repeat count (0 = no repeat)
+        self.total_repeats_done = 0  # Total repeats across all cycles
+        self.top_temp_at_cycle_start = 0.0  # Top temp when cycle started
     
     def _make_empty_metrics(self):
         """Create a fresh empty metrics dict for accumulation."""
@@ -938,68 +944,106 @@ class ProgressReportCallback(BaseCallback):
             m['ns_vacation_avg_temps'].append(ns_result['avg_temp'])
             m['ns_hourly_costs_all_days'].append(ns_result['hourly_cost'])
         
-        # ============================================================
-        # ITERATION BOUNDARY
-        # ============================================================
-        self.steps_in_iteration += 1
-        
-        if self.steps_in_iteration >= self.steps_per_iteration:
-            self.iteration += 1
-            self.steps_in_iteration = 0
-            
-            # Update learning rate
-            new_lr = calculate_learning_rate(self.base_lr, self.iteration)
-            self.model.learning_rate = new_lr
-            
-            # Track simultaneous start deltas from env cumulative counters
-            sim_delta = env.total_simultaneous_start_days - self._prev_sim_start_days
-            both_delta = env.total_both_loaded_days - self._prev_both_loaded_days
-            dw_before_w_delta = env.total_dishwasher_before_washer_days - self._prev_dw_before_w_days
-            self.iter_metrics['simultaneous_start_days'] = sim_delta
-            self.iter_metrics['both_loaded_days'] = both_delta
-            self.iter_metrics['dishwasher_before_washer_days'] = dw_before_w_delta
-            self._prev_sim_start_days = env.total_simultaneous_start_days
-            self._prev_both_loaded_days = env.total_both_loaded_days
-            self._prev_dw_before_w_days = env.total_dishwasher_before_washer_days
-            
-            # Merge iteration metrics into short and long accumulators
-            self._merge_metrics_into(self.short_metrics, self.iter_metrics)
-            self.short_metrics_count += 1
-            self._merge_metrics_into(self.long_metrics, self.iter_metrics)
-            self.long_metrics_count += 1
-            
-            # Determine report type
-            is_short_report = (self.iteration % self.short_report_interval == 0)
-            is_long_report = (self.iteration % self.long_report_interval == 0)
-            
-            if not is_short_report and not is_long_report:
-                print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK]", flush=True)
-            
-            if is_short_report:
-                derived = self._derive_report_metrics(self.short_metrics)
-                self._print_full_report(derived, env.day_of_year, env.ambient_temp,
-                    f"SHORT REPORT (avg over {self.short_report_interval} iter)")
-                self._write_csv(derived)
-                self._reset_short_accumulators()
-            
-            if is_long_report:
-                derived = self._derive_report_metrics(self.long_metrics)
-                self._print_full_report(derived, env.day_of_year, env.ambient_temp,
-                    f"LONG REPORT (avg over {self.long_report_interval} iter)")
-                self._reset_long_accumulators()
-            
-            # Checkpoint
-            if self.checkpoint_interval > 0 and self.iteration % self.checkpoint_interval == 0 and self.iteration > 0:
-                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                checkpoint_path = f"models/checkpoint_{self.num_iterations}iter_{self.iteration}_{timestamp}.zip"
-                print(f"\n[CHECKPOINT] Saving model at iteration {self.iteration}: {checkpoint_path}")
-                self.model.save(checkpoint_path)
-                print(f"[OK] Checkpoint saved\n")
-            
-            # Reset iteration accumulators for next iteration
-            self._reset_iteration_accumulators()
-        
         return True
+
+    def _on_rollout_end(self) -> None:
+        """Called at the end of a PPO rollout (every 192 steps = 1 iteration).
+        Handles PPO cycle repeats when cold events occur."""
+        env = self.training_env.envs[0]
+        while hasattr(env, 'env'):
+            env = env.env
+        
+        # Check if a cold event occurred in this PPO cycle
+        cold_event = env.cold_event_in_ppo_cycle if hasattr(env, 'cold_event_in_ppo_cycle') else False
+        
+        # If cold event and repeats enabled, replay this cycle
+        if cold_event and self.n_repeats > 0 and self.current_repeat < self.n_repeats:
+            # Save state before replay
+            if self.ppo_cycle_state is None:
+                self.ppo_cycle_state = env.save_ppo_snapshot()
+            
+            # Restore state and replay
+            env.restore_ppo_snapshot(self.ppo_cycle_state)
+            env.in_replay = True
+            env.replay_repeat_count = self.current_repeat + 1
+            
+            # Run the same PPO cycle again with updated model weights
+            # The model will be updated after this rollout ends
+            self.current_repeat += 1
+            self.total_repeats_done += 1
+            
+            # Print iteration with repeat info
+            top_temp = env.get_top_temp() if hasattr(env, 'get_top_temp') else 0
+            print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat {self.current_repeat}, top temp {top_temp:.1f}°C", flush=True)
+            
+            # Don't increment iteration yet, don't merge metrics yet
+            # The iteration will be incremented after all repeats complete
+            return
+        
+        # No repeat needed or max repeats reached
+        if self.current_repeat > 0:
+            # Final repeat completed - restore original state and merge metrics
+            if self.ppo_cycle_state is not None:
+                env.restore_ppo_snapshot(self.ppo_cycle_state)
+                env.in_replay = False
+            self.current_repeat = 0
+            self.ppo_cycle_state = None
+        
+        # Increment iteration and merge metrics
+        self.iteration += 1
+        self.steps_in_iteration = 0
+        
+        # Update learning rate
+        new_lr = calculate_learning_rate(self.base_lr, self.iteration)
+        self.model.learning_rate = new_lr
+        
+        # Track simultaneous start deltas from env cumulative counters
+        sim_delta = env.total_simultaneous_start_days - self._prev_sim_start_days
+        both_delta = env.total_both_loaded_days - self._prev_both_loaded_days
+        dw_before_w_delta = env.total_dishwasher_before_washer_days - self._prev_dw_before_w_days
+        self.iter_metrics['simultaneous_start_days'] = sim_delta
+        self.iter_metrics['both_loaded_days'] = both_delta
+        self.iter_metrics['dishwasher_before_washer_days'] = dw_before_w_delta
+        self._prev_sim_start_days = env.total_simultaneous_start_days
+        self._prev_both_loaded_days = env.total_both_loaded_days
+        self._prev_dw_before_w_days = env.total_dishwasher_before_washer_days
+        
+        # Merge iteration metrics into short and long accumulators
+        self._merge_metrics_into(self.short_metrics, self.iter_metrics)
+        self.short_metrics_count += 1
+        self._merge_metrics_into(self.long_metrics, self.iter_metrics)
+        self.long_metrics_count += 1
+        
+        # Determine report type
+        is_short_report = (self.iteration % self.short_report_interval == 0)
+        is_long_report = (self.iteration % self.long_report_interval == 0)
+        
+        if not is_short_report and not is_long_report:
+            print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK]", flush=True)
+        
+        if is_short_report:
+            derived = self._derive_report_metrics(self.short_metrics)
+            self._print_full_report(derived, env.day_of_year, env.ambient_temp,
+                f"SHORT REPORT (avg over {self.short_report_interval} iter)")
+            self._write_csv(derived)
+            self._reset_short_accumulators()
+        
+        if is_long_report:
+            derived = self._derive_report_metrics(self.long_metrics)
+            self._print_full_report(derived, env.day_of_year, env.ambient_temp,
+                f"LONG REPORT (avg over {self.long_report_interval} iter)")
+            self._reset_long_accumulators()
+        
+        # Checkpoint
+        if self.checkpoint_interval > 0 and self.iteration % self.checkpoint_interval == 0 and self.iteration > 0:
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            checkpoint_path = f"models/checkpoint_{self.num_iterations}iter_{self.iteration}_{timestamp}.zip"
+            print(f"\n[CHECKPOINT] Saving model at iteration {self.iteration}: {checkpoint_path}")
+            self.model.save(checkpoint_path)
+            print(f"[OK] Checkpoint saved\n")
+        
+        # Reset iteration accumulators for next iteration
+        self._reset_iteration_accumulators()
 
     def _print_full_report(self, metrics, day_of_year, ambient_temp, report_label):
         """Print a full progress report."""
