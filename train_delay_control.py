@@ -979,6 +979,10 @@ class ProgressReportCallback(BaseCallback):
             # Don't increment iteration yet, don't merge metrics yet
             # The iteration will be incremented after all repeats complete
             return
+            
+            # Don't increment iteration yet, don't merge metrics yet
+            # The iteration will be incremented after all repeats complete
+            return
         
         # No repeat needed or max repeats reached
         if self.current_repeat > 0:
@@ -992,6 +996,10 @@ class ProgressReportCallback(BaseCallback):
         # Increment iteration and merge metrics
         self.iteration += 1
         self.steps_in_iteration = 0
+        
+        # Print iteration line for every PPO cycle (not just reports)
+        top_temp = env.get_top_temp() if hasattr(env, 'get_top_temp') else 0
+        print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat 0, top temp {top_temp:.1f}°C", flush=True)
         
         # Update learning rate
         new_lr = calculate_learning_rate(self.base_lr, self.iteration)
