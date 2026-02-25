@@ -973,7 +973,7 @@ class ProgressReportCallback(BaseCallback):
             self.total_repeats_done += 1
             
             # Print iteration with repeat info
-            top_temp = env.get_top_temp() if hasattr(env, 'get_top_temp') else 0
+            top_temp = env.top_tank_temp if hasattr(env, 'top_tank_temp') else 0
             print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat {self.current_repeat}, top temp {top_temp:.1f}°C", flush=True)
             
             # Don't increment iteration yet, don't merge metrics yet
@@ -994,7 +994,7 @@ class ProgressReportCallback(BaseCallback):
         self.steps_in_iteration = 0
         
         # Print iteration line for every PPO cycle (not just reports)
-        top_temp = env.get_top_temp() if hasattr(env, 'get_top_temp') else 0
+        top_temp = env.top_tank_temp if hasattr(env, 'top_tank_temp') else 0
         print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat 0, top temp {top_temp:.1f}°C", flush=True)
         
         # Update learning rate
@@ -1022,8 +1022,7 @@ class ProgressReportCallback(BaseCallback):
         is_short_report = (self.iteration % self.short_report_interval == 0)
         is_long_report = (self.iteration % self.long_report_interval == 0)
         
-        if not is_short_report and not is_long_report:
-            print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK]", flush=True)
+        # Note: Iteration line is already printed in _on_rollout_end, no need to print again here
         
         if is_short_report:
             derived = self._derive_report_metrics(self.short_metrics)
