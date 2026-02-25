@@ -336,6 +336,8 @@ class ProgressReportCallback(BaseCallback):
             'dishwasher_cold_temp_differences': [],
             'washer_missed_cycles': 0,
             'dishwasher_missed_cycles': 0,
+            'washer_late_starts': 0,
+            'dishwasher_late_starts': 0,
             'washer_delays': [],
             'dishwasher_delays': [],
             'washer_starts_optimal': 0,
@@ -522,8 +524,8 @@ class ProgressReportCallback(BaseCallback):
             'dishwasher_cold_start_percentage': (m['dishwasher_cold_starts'] / m['dishwasher_starts'] * 100) if m['dishwasher_starts'] > 0 else 0,
             'avg_dishwasher_cold_temp_difference': np.mean(m['dishwasher_cold_temp_differences']) if m['dishwasher_cold_temp_differences'] else 0,
             'worst_dishwasher_cold_temp_difference': max(m['dishwasher_cold_temp_differences']) if m['dishwasher_cold_temp_differences'] else 0,
-            'washer_missed_percentage': ((1 - m['washer_starts'] / m['washer_loads']) * 100) if m['washer_loads'] > 0 else 0,
-            'dishwasher_missed_percentage': ((1 - m['dishwasher_starts'] / m['dishwasher_loads']) * 100) if m['dishwasher_loads'] > 0 else 0,
+            'washer_late_percentage': (m['washer_late_starts'] / m['washer_loads'] * 100) if m['washer_loads'] > 0 else 0,
+            'dishwasher_late_percentage': (m['dishwasher_late_starts'] / m['dishwasher_loads'] * 100) if m['dishwasher_loads'] > 0 else 0,
             'washer_missed_cycles': m['washer_missed_cycles'],
             'dishwasher_missed_cycles': m['dishwasher_missed_cycles'],
             'total_showers': m['total_showers'],
@@ -630,7 +632,7 @@ class ProgressReportCallback(BaseCallback):
             'max_external_air_temperature', 'avg_daily_showers', 'avg_daily_washer_loads',
             'avg_daily_washer_starts', 'avg_daily_dishwasher_loads', 'avg_daily_dishwasher_starts',
             'cold_shower_percentage', 'avg_shower_cold_temp_difference',
-            'washer_cold_start_percentage', 'dishwasher_cold_start_percentage', 'washer_missed_percentage', 'dishwasher_missed_percentage',
+            'washer_cold_start_percentage', 'dishwasher_cold_start_percentage', 'washer_late_percentage', 'dishwasher_late_percentage',
             'total_showers', 'total_cold_showers', 'total_washer_starts', 'total_dishwasher_starts',
             'heating_0_pct', 'heating_1_pct', 'heating_2_pct', 'heating_3_pct', 'heating_4_pct',
             'washer_delay_action_percentage', 'dishwasher_delay_action_percentage', 'avg_washer_delay_hours',
@@ -641,6 +643,7 @@ class ProgressReportCallback(BaseCallback):
             'avg_day_of_year', 'min_day_of_year', 'max_day_of_year',
             'vacation_days', 'non_vacation_days', 'total_days',
             'washer_missed_cycles', 'dishwasher_missed_cycles',
+            'washer_late_starts', 'dishwasher_late_starts',
             'vacation_occurrences', 'avg_tank_temp_7h_before_return', 'avg_tank_temp_at_return', 'avg_tank_temp_at_vacation_start', 'avg_heating_preheating', 'avg_heating_rest_of_vacation',
             'ns_avg_electrical_cost_per_day', 'ns_avg_total_daily_cost_all_days',
             'ns_offpeak_cost_percentage', 'ns_peak_cost_percentage',
@@ -811,6 +814,8 @@ class ProgressReportCallback(BaseCallback):
                 washer_delay = info.get('washer_delay_hours', 0)
                 if washer_delay > 0:
                     m['washer_delays'].append(washer_delay)
+                if washer_delay >= 4:
+                    m['washer_late_starts'] += 1
                 
                 if 22 <= hour_of_day or hour_of_day < 4:
                     m['washer_starts_optimal'] += 1
@@ -836,6 +841,8 @@ class ProgressReportCallback(BaseCallback):
                 dw_delay = info.get('dishwasher_delay_hours', 0)
                 if dw_delay > 0:
                     m['dishwasher_delays'].append(dw_delay)
+                if dw_delay >= 4:
+                    m['dishwasher_late_starts'] += 1
                 
                 if 0 <= hour_of_day < 4:
                     m['dishwasher_starts_optimal'] += 1
@@ -1064,8 +1071,8 @@ class ProgressReportCallback(BaseCallback):
         print(f"  Dishwasher Before Washer %:     {dw_before_w_pct:8.1f}%")
         print()
         print(f"APPLIANCE FAILURES (Smart Only):")
-        print(f"  Washer Failed to Start %:       {metrics['washer_missed_percentage']:8.1f}%")
-        print(f"  Dishwasher Failed to Start %:   {metrics['dishwasher_missed_percentage']:8.1f}%")
+        print(f"  Washer Late Start %:            {metrics['washer_late_percentage']:8.1f}%")
+        print(f"  Dishwasher Late Start %:        {metrics['dishwasher_late_percentage']:8.1f}%")
         print()
         print(f"VACATION PREHEATING (Smart Only):")
         print(f"  Vacation Occurrences:           {metrics['vacation_occurrences']:8.0f}")
@@ -1179,8 +1186,8 @@ class ProgressReportCallback(BaseCallback):
             'avg_shower_cold_temp_difference': metrics['avg_shower_cold_temp_difference'],
             'washer_cold_start_percentage': metrics['washer_cold_start_percentage'],
             'dishwasher_cold_start_percentage': metrics['dishwasher_cold_start_percentage'],
-            'washer_missed_percentage': metrics['washer_missed_percentage'],
-            'dishwasher_missed_percentage': metrics['dishwasher_missed_percentage'],
+            'washer_late_percentage': metrics['washer_late_percentage'],
+            'dishwasher_late_percentage': metrics['dishwasher_late_percentage'],
             'total_showers': metrics['total_showers'],
             'total_cold_showers': metrics['total_cold_showers'],
             'total_washer_starts': metrics['total_washer_starts'],
