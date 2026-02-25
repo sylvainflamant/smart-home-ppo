@@ -953,8 +953,8 @@ class ProgressReportCallback(BaseCallback):
         while hasattr(env, 'env'):
             env = env.env
         
-        # Check if a cold event occurred in this PPO cycle
-        cold_event = env.cold_event_in_ppo_cycle if hasattr(env, 'cold_event_in_ppo_cycle') else False
+        # Check if a cold event occurred in this PPO rollout (persistent state)
+        cold_event = env.cold_event_in_ppo_rollout if hasattr(env, 'cold_event_in_ppo_rollout') else False
         
         # If cold event and repeats enabled, replay this cycle
         if cold_event and self.n_repeats > 0 and self.current_repeat < self.n_repeats:
@@ -988,6 +988,12 @@ class ProgressReportCallback(BaseCallback):
                 env.in_replay = False
             self.current_repeat = 0
             self.ppo_cycle_state = None
+            # Reset persistent rollout state after all repeats complete
+            env.cold_event_in_ppo_rollout = False
+            env.cold_shower_in_ppo_rollout = False
+            env.washer_cold_event_in_ppo_rollout = False
+            env.dishwasher_cold_event_in_ppo_rollout = False
+            env.cold_shower_temp_shortfall_rollout = 0.0
         
         # Increment iteration and merge metrics
         self.iteration += 1
