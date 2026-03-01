@@ -50,7 +50,7 @@ reward = -energy_cost
 
 ## 2. Comfort (Weight: 2.0)
 
-Rewards comfortable showers and penalizes cold showers with a quadratic penalty that scales with a context-dependent multiplier.
+Rewards comfortable showers and penalizes cold showers with a quadratic penalty. The penalty is **5x stronger during repeat cycles triggered by shower cold events**, forcing the model to prioritize fixing cold shower issues.
 
 ### Shower Multiplier
 
@@ -70,13 +70,20 @@ Comfortable shower (temp ≥ desired):
 reward = +10.0 × multiplier
 ```
 
-Cold shower (temp < desired) — quadratic penalty with escalating severity:
+Cold shower (temp < desired) — unified quadratic penalty:
+```
+penalty = -(deficit²) × multiplier × penalty_multiplier
+```
 
-| Temperature Deficit | Penalty |
-|--------------------|---------|
-| 0–1°C below | -(deficit²) × 1.0 × multiplier |
-| 1–2°C below | -(deficit²) × 1.25 × multiplier |
-| > 2°C below | -(deficit²) × 1.5 × multiplier |
+Where `penalty_multiplier` is:
+- **5.0** when in repeat mode due to shower cold event (strongly encourages fixing cold showers)
+- **1.0** otherwise (normal training)
+
+Example penalties:
+- 1°C deficit, no appliances: -(1²) × 0.1 × 1.0 = -0.1
+- 1°C deficit, repeat mode: -(1²) × 0.1 × 5.0 = -0.5
+- 3°C deficit, no appliances: -(3²) × 0.1 × 1.0 = -0.9
+- 3°C deficit, repeat mode: -(3²) × 0.1 × 5.0 = -4.5
 
 ---
 
@@ -84,28 +91,28 @@ Cold shower (temp < desired) — quadratic penalty with escalating severity:
 
 Maintains optimal tank temperatures with separate day/night goals and an overheating penalty.
 
-### Overheating Penalty (avg_temp > 60°C)
+### Overheating Penalty (avg_temp > 62°C)
 
 ```
-penalty = -(excess_temp ^ 1.5) × 2.0
+penalty = -(excess_temp ^ 1.5)
 ```
 
-### Daytime Goal (Midnight–3 AM, 6 AM–Midnight): 53°C
+### Daytime Goal (Midnight–3 AM, 6 AM–Midnight): 56°C
 
 ```
-efficiency_reward += 20 - |avg_temp - 53|
+efficiency_reward += 20 - |avg_temp - 56|
 ```
 
 | Temperature | Reward |
 |-------------|--------|
-| 53°C (goal) | +20.0 |
-| 48°C or 58°C | +15.0 |
-| 43°C or 63°C | +10.0 |
-| 33°C or 73°C | 0.0 |
+| 56°C (goal) | +20.0 |
+| 51°C or 61°C | +15.0 |
+| 46°C or 66°C | +10.0 |
+| 36°C or 76°C | 0.0 |
 
-### Nighttime Goal (3 AM–6 AM): 43°C
+### Nighttime Goal (3 AM–6 AM): 48°C
 
-Same reward curve centered on 43°C.
+Same reward curve centered on 48°C.
 
 ---
 

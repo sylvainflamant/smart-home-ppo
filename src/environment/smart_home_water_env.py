@@ -211,8 +211,20 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.replay_mode = self.config.get('replay_mode', False)
         self.replay_n_repeats = self.config.get('replay_n_repeats', 0)  # 0 = disabled, N = always replay N times on cold event days
         
+        # Flag to track if we're in repeat mode due to shower cold event (set by callback)
+        self.in_repeat_due_to_shower = False
+        
         # Flag to track if this is the first reset (for continuous time)
         self._first_reset = True
+        
+        # Temperature tracking for repeat verification
+        self.repeat_0_temperatures = []  # List of (ambient_temp, inlet_water_temp) tuples from repeat 0
+        self.current_repeat_temperatures = []  # List of (ambient_temp, inlet_water_temp) tuples for current repeat
+        self.repeat_0_temp_index = 0  # Index for comparing temperatures
+        
+        # Random state tracking for deterministic repeats
+        self.repeat_0_random_states = []  # List of random states at start of each step during repeat 0
+        self.current_step_index = 0  # Current step index for tracking random states
         
         # State variables
         self.reset()
@@ -242,7 +254,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # Time parameters
         self.dt = 0.1  # 6 minutes (0.1 hours) per substep for thermal dynamics
         self.substeps = 10  # 10 substeps per hour for accurate thermal simulation
-        self.max_steps = self.config.get('max_steps', 168)  # 1 week
+        self.max_steps = self.config.get('max_steps', 192)  # 8 days
         
     def _setup_household_members(self):
         """Setup household member profiles and preferences"""
@@ -367,9 +379,8 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # Action space: Multi-discrete
         # [heating_level (0-4), washer_delay (0-7), dishwasher_delay (0-7)]
         # heating_level: 0=off, 1=1250W, 2=2500W, 3=3750W, 4=5000W
-        # washer_delay: 0-7 maps to -1 to 6 hours (0→-1, 1→0, 2→1, ..., 7→6)
-        #   -1 and 0 = immediate start, 1-6 = delay N hours (clamped to 6h max)
-        # dishwasher_delay: 0-7 maps to -1 to 6 hours (same mapping)
+        # washer_delay: 0-7 (0 = immediate start, 1-7 = delay 1-7 hours)
+        # dishwasher_delay: 0-7 (0 = immediate start, 1-7 = delay 1-7 hours)
         self.action_space = spaces.MultiDiscrete([5, 8, 8])
         
     def _generate_electricity_prices(self):
@@ -624,6 +635,14 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             
     def reset(self, seed: Optional[int] = None, options: Optional[Dict] = None):
         """Reset environment to initial state"""
+        
+        # CRITICAL: During replay, the callback has already called restore_ppo_snapshot()
+        # and set_forced_events_from_cycle() to set up the correct state. SB3 calls reset()
+        # between rollouts, which would destroy the carefully restored snapshot state.
+        # During replay, just return the current observation without touching any state.
+        if getattr(self, 'in_replay', False):
+            return self._get_observation(), {}
+        
         super().reset(seed=seed)
         
         # Initialize tank temperatures (stratified) - ONLY on first reset
@@ -645,23 +664,31 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self._first_reset = False
         
         # Initialize temperatures using San Jose model
-        # Initial condition: inlet water temperature = 10°C
-        temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
-        self.ambient_temp = temps['ambient_temp']
-        self.inlet_water_temp = 10.0  # Override with initial condition
-        self.daily_avg_temp = temps['daily_avg_temp']
+        # Only on first reset — subsequent resets happen between every step (because
+        # terminated=True after step 192) and _update_time_and_environment() already
+        # handles temperature updates. Calling temp_model.update() here would consume
+        # random numbers, desynchronizing the RNG between repeat 0 and replays.
+        if not hasattr(self, '_temps_initialized'):
+            temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
+            self.ambient_temp = temps['ambient_temp']
+            self.inlet_water_temp = 10.0  # Override with initial condition
+            self.daily_avg_temp = temps['daily_avg_temp']
+            self._temps_initialized = True
         
         # Household state
-        self.people_state = {}
-        for person_id in range(self.num_people):
-            self.people_state[person_id] = {
-                'at_home': True,
-                'last_shower_hours': np.random.uniform(8.0, 24.0),
-                'shower_taken_this_step': False,
-                'daily_shower_count': 0,  # Track daily shower count (max 2 per person)
-                'shower_taken_yesterday': False,  # Track if shower was taken previous day
-                'last_shower_elapsed_hours': -5.0,  # Track elapsed hours since last shower (for 4-hour cooldown)
-            }
+        # Preserve people_state across episode boundaries (SB3 calls reset() every step
+        # after first episode since terminated=True). Only initialize on first reset.
+        if not hasattr(self, 'people_state') or self._first_reset:
+            self.people_state = {}
+            for person_id in range(self.num_people):
+                self.people_state[person_id] = {
+                    'at_home': True,
+                    'last_shower_hours': np.random.uniform(8.0, 24.0),
+                    'shower_taken_this_step': False,
+                    'daily_shower_count': 0,  # Track daily shower count (max 2 per person)
+                    'shower_taken_yesterday': False,  # Track if shower was taken previous day
+                    'last_shower_elapsed_hours': -5.0,  # Track elapsed hours since last shower (for 4-hour cooldown)
+                }
             
         # Appliance state
         # Preserve washer state across episode boundaries if in progress
@@ -672,6 +699,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.washer_running = False
             self.washer_time_remaining = 0.0
             self.washer_load_price = None  # Price when washer was loaded
+            self.washer_load_hour = None  # Hour when washer was loaded (for deadline checking)
             self.washer_started_before_peak = False  # Track if started before peak
             self.washer_cooldown_hours = 0.0  # Hours until can load again (3-hour cooldown)
             self.washer_cycle_completed_yesterday = False  # Track if washer cycle was completed previous day
@@ -712,13 +740,26 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                 self.dishwasher_frozen_delay = 0
         
         # Initialize daily tracking flags
-        self.washer_loaded_today = False  # Track if washer was loaded today
-        self.dishwasher_loaded_today = False  # Track if dishwasher was loaded today
-        self.simultaneous_start_today = False  # Track if both appliances started on same day
-        self.washer_started_today = False  # Track if washer started today
-        self.dishwasher_started_today = False  # Track if dishwasher started today
-        self.washer_start_hour_today = -1  # Hour when washer started today (-1 = not started)
-        self.dishwasher_start_hour_today = -1  # Hour when dishwasher started today (-1 = not started)
+        # IMPORTANT: Only initialize these on first reset. They are reset daily at hour 0
+        # in _simulate_household_activities(). Resetting here would wipe them mid-day
+        # since SB3 calls reset() every step (terminated=True after max_steps).
+        if not hasattr(self, 'washer_loaded_today'):
+            self.washer_loaded_today = False  # Track if washer was loaded today
+        if not hasattr(self, 'dishwasher_loaded_today'):
+            self.dishwasher_loaded_today = False  # Track if dishwasher was loaded today
+        # IMPORTANT: Only initialize these on first reset. They are reset daily at hour 0
+        # in _update_time_and_environment(). Resetting here would wipe them mid-day
+        # since SB3 calls reset() every step (terminated=True after max_steps).
+        if not hasattr(self, 'simultaneous_start_today'):
+            self.simultaneous_start_today = False  # Track if both appliances started on same day
+        if not hasattr(self, 'washer_started_today'):
+            self.washer_started_today = False  # Track if washer started today
+        if not hasattr(self, 'dishwasher_started_today'):
+            self.dishwasher_started_today = False  # Track if dishwasher started today
+        if not hasattr(self, 'washer_start_hour_today'):
+            self.washer_start_hour_today = -1  # Hour when washer started today (-1 = not started)
+        if not hasattr(self, 'dishwasher_start_hour_today'):
+            self.dishwasher_start_hour_today = -1  # Hour when dishwasher started today (-1 = not started)
         
         # Track previous load states to detect transitions (for accurate load counting)
         self.prev_washer_loaded = False  # Previous step's washer_loaded state
@@ -726,6 +767,29 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         
         # Deferred shower queue (for people who defer to next hour)
         self.deferred_showers = defaultdict(list)
+        
+        # Forced load hours for repeats (workaround for deterministic timing)
+        # IMPORTANT: Preserve forced events during replay - reset() is called by SB3
+        # between rollouts, but during replay we need to keep the forced events intact
+        if not getattr(self, 'in_replay', False):
+            self.forced_washer_load_hour = None
+            self.forced_dishwasher_load_hour = None
+            
+            # Forced appliance loads for repeats (list of {appliance, day, hour} dicts)
+            self.forced_appliance_loads = []
+            self.forced_appliance_load_index = 0
+            
+            # Forced shower events for repeats (workaround for deterministic timing)
+            self.forced_shower_events = []  # List of complete shower event dicts to replay
+            self.forced_shower_index = 0  # Current index in forced_shower_events
+            
+            # Track shower events during PPO cycle for repeat workaround
+            self.shower_events_this_cycle = []  # List of complete shower event dicts
+        else:
+            # During replay: reset indices so forced events replay from the beginning
+            self.forced_appliance_load_index = 0
+            self.forced_shower_index = 0
+            self.shower_events_this_cycle = []
         
         # Vacation system - generate vacations for the year if not already done
         # Vacations are date-based, so they're automatically preserved across episode boundaries
@@ -745,34 +809,63 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self._prev_vacation_mode = False
         
         # Performance tracking
-        self.total_energy_cost = 0.0
-        self.total_steps = 0  # Track total steps for running average
-        self.running_avg_daily_cost = 0.0  # Running average of daily electrical cost
-        self.daily_cost_accumulator = 0.0  # Accumulate cost for current day
-        self.comfort_violations = 0
-        self.appliance_delays = 0
-        self.appliance_failures = 0  # Track 18-hour deadline failures
+        # IMPORTANT: Cumulative counters must persist across reset() calls since SB3
+        # calls reset() every step. Only initialize once via hasattr guards.
+        # Operational state (daily accumulators, histories) can reset each episode.
+        if not hasattr(self, 'total_energy_cost'):
+            self.total_energy_cost = 0.0
+        if not hasattr(self, 'total_steps'):
+            self.total_steps = 0  # Track total steps for running average
+        if not hasattr(self, 'running_avg_daily_cost'):
+            self.running_avg_daily_cost = 0.0  # Running average of daily electrical cost
+        if not hasattr(self, 'daily_cost_accumulator'):
+            self.daily_cost_accumulator = 0.0  # Accumulate cost for current day
+        if not hasattr(self, 'comfort_violations'):
+            self.comfort_violations = 0
+        if not hasattr(self, 'appliance_delays'):
+            self.appliance_delays = 0
+        if not hasattr(self, 'appliance_failures'):
+            self.appliance_failures = 0  # Track 18-hour deadline failures
         
         # Activity tracking (cumulative across entire training)
-        self.total_showers = 0  # Total showers taken
-        self.total_washer_cycles = 0  # Total washer cycles completed
-        self.total_dishwasher_cycles = 0  # Total dishwasher cycles completed
-        self.total_washer_loads = 0  # Total washer loads generated
-        self.total_dishwasher_loads = 0  # Total dishwasher loads generated
-        self.total_washer_missed = 0  # Total washer cycles missed (18-hour deadline)
-        self.total_dishwasher_missed = 0  # Total dishwasher cycles missed (18-hour deadline)
-        self.total_days = 0  # Total days elapsed (for averaging)
-        self.non_vacation_days = 0  # Days that are not full vacation days (for activity averaging)
-        self.total_simultaneous_start_days = 0  # Count of days with simultaneous starts
-        self.total_both_loaded_days = 0  # Count of days when both appliances were loaded
-        self.total_dishwasher_before_washer_days = 0  # Count of days when dishwasher started before washer
+        if not hasattr(self, 'total_showers'):
+            self.total_showers = 0  # Total showers taken
+        if not hasattr(self, 'total_washer_cycles'):
+            self.total_washer_cycles = 0  # Total washer cycles completed
+        if not hasattr(self, 'total_dishwasher_cycles'):
+            self.total_dishwasher_cycles = 0  # Total dishwasher cycles completed
+        if not hasattr(self, 'total_washer_loads'):
+            self.total_washer_loads = 0  # Total washer loads generated
+        if not hasattr(self, 'total_dishwasher_loads'):
+            self.total_dishwasher_loads = 0  # Total dishwasher loads generated
+        if not hasattr(self, 'total_washer_missed'):
+            self.total_washer_missed = 0  # Total washer cycles missed (18-hour deadline)
+        if not hasattr(self, 'total_dishwasher_missed'):
+            self.total_dishwasher_missed = 0  # Total dishwasher cycles missed (18-hour deadline)
+        if not hasattr(self, 'total_days'):
+            self.total_days = 0  # Total days elapsed (for averaging)
+        if not hasattr(self, 'non_vacation_days'):
+            self.non_vacation_days = 0  # Days that are not full vacation days (for activity averaging)
+        if not hasattr(self, 'total_simultaneous_start_days'):
+            self.total_simultaneous_start_days = 0  # Count of days with simultaneous starts
+        if not hasattr(self, 'total_both_loaded_days'):
+            self.total_both_loaded_days = 0  # Count of days when both appliances were loaded
+        if not hasattr(self, 'total_dishwasher_before_washer_days'):
+            self.total_dishwasher_before_washer_days = 0  # Count of days when dishwasher started before washer
         
         # Temperature tracking (cumulative across entire training)
-        self.total_avg_temp_sum = 0.0  # Sum of average tank temperatures
-        self.total_top_temp_sum = 0.0  # Sum of top layer temperatures
-        self.total_bottom_temp_sum = 0.0  # Sum of bottom layer temperatures
-        self.total_temp_samples = 0  # Number of temperature samples taken
-        self.non_vacation_days = 0  # Days that are not full vacation days (for activity averaging)
+        if not hasattr(self, 'total_avg_temp_sum'):
+            self.total_avg_temp_sum = 0.0  # Sum of average tank temperatures
+        if not hasattr(self, 'total_top_temp_sum'):
+            self.total_top_temp_sum = 0.0  # Sum of top layer temperatures
+        if not hasattr(self, 'total_bottom_temp_sum'):
+            self.total_bottom_temp_sum = 0.0  # Sum of bottom layer temperatures
+        if not hasattr(self, 'total_temp_samples'):
+            self.total_temp_samples = 0  # Number of temperature samples taken
+        
+        # History for stability calculations (operational, resets each episode)
+        self.temp_history = []
+        self.heating_history = []
         
         # History for stability calculations
         self.temp_history = []
@@ -781,12 +874,41 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # Initialize steps_since_ppo_update (used in step method)
         self.steps_since_ppo_update = 0
         
+        # Initialize event timings dictionary for recording all events during this PPO cycle
+        # Only initialize once at the very beginning, then preserve across episodes within the same PPO cycle
+        if not hasattr(self, 'ppo_cycle_event_timings'):
+            self.ppo_cycle_event_timings = {
+                'washer_loads': [],
+                'dishwasher_loads': [],
+                'shower_events': []
+            }
+        
+        # Track which day of the PPO cycle we're on (0-7 for 8-day cycle)
+        # This is used for event recording and replay
+        if not hasattr(self, 'ppo_cycle_day'):
+            self.ppo_cycle_day = 0  # Will be set properly in step()
+        
+        # Save snapshot at the beginning of each PPO cycle (for repeat workaround)
+        # This captures the state before any appliances are loaded
+        # CRITICAL: Only save ONCE per cycle. SB3 calls reset() every step (since terminated=True
+        # after step 192), which would overwrite the snapshot mid-cycle. We use a flag to ensure
+        # the snapshot is only saved at the true start of each cycle.
+        if self.replay_mode and getattr(self, '_need_snapshot_save', True):
+            self.save_ppo_snapshot()
+            self._need_snapshot_save = False
+            # Reset temperature tracking for new PPO cycle
+            self.repeat_0_temperatures = []
+            self.current_repeat_temperatures = []
+            self.repeat_0_random_states = []
+        
         # PPO-Update-Granularity Replay state
         # Persistent cold event state (preserved across episode resets for PPO rollout checking)
         # Always initialize - used by callback even when replay_mode is False
         if self._first_reset or not hasattr(self, 'ppo_update_count'):
             self.ppo_update_count = 0  # Total number of PPO updates (not including repeats)
-            self.ppo_snapshot = None  # Saved state at PPO update boundary (every 256 steps)
+            # Only initialize ppo_snapshot to None if it hasn't been set by save_ppo_snapshot() above
+            if not hasattr(self, 'ppo_snapshot') or self.ppo_snapshot is None:
+                self.ppo_snapshot = None  # Saved state at PPO update boundary
             # Metrics for tracking replay effectiveness
             self.total_cold_event_cycles = 0  # Total cycles with cold events
             self.solved_cold_event_cycles = 0  # Cycles where cold event was fixed after replay
@@ -797,6 +919,25 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.washer_cold_event_in_ppo_rollout = False  # Whether cold event was a washer
             self.dishwasher_cold_event_in_ppo_rollout = False  # Whether cold event was a dishwasher
             self.cold_shower_temp_shortfall_rollout = 0.0  # Temperature shortfall for cold shower
+            
+            # Track worst cold event by category in current PPO rollout
+            self.worst_washer_cold_type = 'none'
+            self.worst_washer_cold_shortfall = 0.0
+            self.worst_washer_cold_temp = 0.0
+            self.worst_washer_cold_hour = 0
+            self.worst_washer_cold_delay = 0
+            
+            self.worst_dishwasher_cold_type = 'none'
+            self.worst_dishwasher_cold_shortfall = 0.0
+            self.worst_dishwasher_cold_temp = 0.0
+            self.worst_dishwasher_cold_hour = 0
+            self.worst_dishwasher_cold_delay = 0
+            
+            self.worst_shower_cold_type = 'none'
+            self.worst_shower_cold_shortfall = 0.0
+            self.worst_shower_cold_temp = 0.0
+            self.worst_shower_cold_hour = 0
+            self.worst_shower_cold_delay = 0
         
         if self.replay_mode:
             # Reset per-episode replay state (keep ppo_snapshot across resets for replay)
@@ -817,6 +958,88 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.prev_cycle_hour = 0
         
         return self._get_observation(), {}
+        
+    def set_forced_load_hours(self, washer_hour=None, dishwasher_hour=None):
+        """Set forced load hours for repeats (workaround for deterministic appliance timing).
+        If set, appliances will load at these specific hours instead of using random generation."""
+        self.forced_washer_load_hour = washer_hour
+        self.forced_dishwasher_load_hour = dishwasher_hour
+    
+    def clear_forced_load_hours(self):
+        """Clear forced load hours to resume normal random generation."""
+        self.forced_washer_load_hour = None
+        self.forced_dishwasher_load_hour = None
+    
+    def set_forced_shower_events(self, shower_events):
+        """Set forced shower events for repeats (workaround for deterministic shower timing).
+        shower_events: list of complete shower event dicts with all details (person_id, desired_temp, water_usage, etc)."""
+        self.forced_shower_events = shower_events
+        self.forced_shower_index = 0
+    
+    def clear_forced_shower_events(self):
+        """Clear forced shower events to resume normal random generation."""
+        self.forced_shower_events = []
+        self.forced_shower_index = 0
+    
+    def record_appliance_load_event(self, appliance_type, day_of_cycle, hour_of_day):
+        """Record when an appliance loads during the PPO cycle.
+        appliance_type: 'washer' or 'dishwasher'
+        day_of_cycle: 0-7 (which day of the 8-day cycle)
+        hour_of_day: 0-23 (which hour of the day)"""
+        if not hasattr(self, 'ppo_cycle_event_timings'):
+            self.ppo_cycle_event_timings = {}
+        
+        key = f"{appliance_type}_loads"
+        if key not in self.ppo_cycle_event_timings:
+            self.ppo_cycle_event_timings[key] = []
+        
+        self.ppo_cycle_event_timings[key].append({
+            'appliance': appliance_type,
+            'day': day_of_cycle,
+            'hour': hour_of_day
+        })
+    
+    def record_shower_event(self, person_id, day_of_cycle, hour_of_day, shower_data):
+        """Record a shower event during the PPO cycle.
+        shower_data: dict with desired_temp, total_water_used, hot_water_used, hot_water_ratio, actual_temp"""
+        if not hasattr(self, 'ppo_cycle_event_timings'):
+            self.ppo_cycle_event_timings = {}
+        
+        key = "shower_events"
+        if key not in self.ppo_cycle_event_timings:
+            self.ppo_cycle_event_timings[key] = []
+        
+        self.ppo_cycle_event_timings[key].append({
+            'person_id': person_id,
+            'day': day_of_cycle,
+            'hour': hour_of_day,
+            'desired_temp': shower_data['desired_temp'],
+            'total_water_used': shower_data['total_water_used'],
+            'hot_water_used': shower_data['hot_water_used'],
+            'hot_water_ratio': shower_data['hot_water_ratio'],
+            'actual_temp': shower_data['actual_temp'],
+            'cold_water_temp': shower_data.get('cold_water_temp', self.inlet_water_temp)
+        })
+    
+    def set_forced_events_from_cycle(self, event_timings):
+        """Set forced events (appliance loads and showers) from a recorded PPO cycle.
+        This enables deterministic replay of the exact same events."""
+        if not hasattr(self, 'ppo_cycle_event_timings'):
+            self.ppo_cycle_event_timings = {}
+        
+        self.ppo_cycle_event_timings = event_timings
+        self.forced_appliance_loads = event_timings.get('washer_loads', []) + event_timings.get('dishwasher_loads', [])
+        self.forced_shower_events = event_timings.get('shower_events', [])
+        self.forced_appliance_load_index = 0
+        self.forced_shower_index = 0
+        
+    def clear_forced_events(self):
+        """Clear all forced events to resume normal random generation."""
+        self.ppo_cycle_event_timings = {}
+        self.forced_appliance_loads = []
+        self.forced_shower_events = []
+        self.forced_appliance_load_index = 0
+        self.forced_shower_index = 0
         
     def _get_observation(self) -> np.ndarray:
         """Get current observation vector (40 elements - updated from 34)"""
@@ -850,7 +1073,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             shower_prob = self._calculate_shower_probability(person_id)
             
             obs.extend([
-                float(person['at_home']),
+                float(not self.vacation_mode),
                 shower_prob,
                 desired_temp,
                 person['last_shower_hours']
@@ -923,7 +1146,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         profile = self.people_profiles[person_id]
         person_state = self.people_state[person_id]
         
-        if not person_state['at_home']:
+        if self.vacation_mode:
             return 0.0
             
         # Time-based probability (refined distribution)
@@ -1126,23 +1349,114 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.washer_loaded_yesterday = getattr(self, 'washer_loaded_today', False)
             self.dishwasher_loaded_yesterday = getattr(self, 'dishwasher_loaded_today', False)
             
-            # Reset today's loading flags
+            # Reset today's loading flags and counters
             self.washer_loaded_today = False
             self.dishwasher_loaded_today = False
         
         # Group people by shared showers
         shower_groups = [(0, 1), (2, 3)]  # (persons 0&1 share shower 1), (persons 2&3 share shower 2)
         
+        # Collect ALL forced shower events for this hour (there may be multiple)
+        forced_shower_events_this_hour = []
+        if self.forced_shower_events:
+            day_of_cycle = self.ppo_cycle_day  # 0-7
+            while self.forced_shower_index < len(self.forced_shower_events):
+                event = self.forced_shower_events[self.forced_shower_index]
+                if event.get('day') == day_of_cycle and event.get('hour') == self.hour_of_day:
+                    forced_shower_events_this_hour.append(event)
+                    self.forced_shower_index += 1
+                else:
+                    break  # Events are ordered chronologically, no more for this hour
+        
         for group in shower_groups:
             # Check if anyone in this group wants to shower
             group_candidates = []
             
+            # If we're in forced shower mode OR in replay, only process forced showers, skip random generation.
+            # During replay with empty forced_shower_events, repeat 0 had no showers, so skip generation entirely.
+            if self.forced_shower_events or getattr(self, 'in_replay', False):
+                # Forced shower mode - find forced shower for this group
+                forced_shower_event = None
+                for evt in forced_shower_events_this_hour:
+                    if evt['person_id'] in group:
+                        forced_shower_event = evt
+                        break
+                
+                # Forced shower mode - only process forced showers for this group
+                if forced_shower_event is not None:
+                    person_id = forced_shower_event['person_id']
+                    person_state = self.people_state[person_id]
+                    
+                    # BYPASS all constraints for forced showers during replay.
+                    # The shower DID happen in repeat 0, so it MUST happen in all repeats.
+                    # Person state (daily_shower_count, shower_taken_this_step) can
+                    # diverge between repeats due to different model actions, but the shower
+                    # timing must remain identical.
+                    
+                    # Keep from repeat 0: person_id, desired_temp, total_shower_water, timing
+                    # Recalculate from current tank state: mixing ratio, hot water used, effective temp
+                    desired_temp = forced_shower_event['desired_temp']
+                    total_shower_water = forced_shower_event['total_water_used']
+                    actual_shower_temp = np.mean(self.layer_temps[-2:])  # Current tank temp
+                    
+                    # Recalculate mixing from current tank temperature
+                    if actual_shower_temp > desired_temp:
+                        cold_water_temp = self.inlet_water_temp
+                        temp_diff = actual_shower_temp - cold_water_temp
+                        if temp_diff > 0.1:
+                            hot_water_ratio = (desired_temp - cold_water_temp) / temp_diff
+                            hot_water_ratio = max(0.0, min(1.0, hot_water_ratio))
+                        else:
+                            hot_water_ratio = 1.0
+                        actual_hot_water_used = total_shower_water * hot_water_ratio
+                        effective_shower_temp = desired_temp
+                    else:
+                        actual_hot_water_used = total_shower_water
+                        hot_water_ratio = 1.0
+                        effective_shower_temp = actual_shower_temp
+                    
+                    # Simulate hot water usage from tank
+                    self._simulate_water_usage(actual_hot_water_used)
+                    
+                    # Record event with saved information
+                    shower_events.append({
+                        'person_id': person_id,
+                        'desired_temp': desired_temp,
+                        'total_water_used': total_shower_water,
+                        'hot_water_used': actual_hot_water_used,
+                        'hot_water_ratio': hot_water_ratio,
+                        'available_temp': actual_shower_temp,
+                        'actual_temp': effective_shower_temp,
+                        'cold_water_temp': self.inlet_water_temp,
+                        'forced': True  # Mark as forced replay
+                    })
+                    
+                    # Record for replay verification
+                    if hasattr(self, 'replay_actual_events'):
+                        self.replay_actual_events['shower_events'].append({
+                            'person_id': person_id,
+                            'day': self.ppo_cycle_day,
+                            'hour': self.hour_of_day,
+                            'hot_water_used': actual_hot_water_used,
+                            'total_water_used': total_shower_water,
+                            'desired_temp': desired_temp
+                        })
+                    
+                    # Update person state
+                    person_state['last_shower_hours'] = 0.0
+                    person_state['shower_taken_this_step'] = True
+                    person_state['daily_shower_count'] = person_state.get('daily_shower_count', 0) + 1
+                    person_state['last_shower_elapsed_hours'] = 0.0
+                
+                # Skip normal shower generation for this group when in forced mode
+                continue
+            
+            # Normal random shower generation
             for person_id in group:
                 person_state = self.people_state[person_id]
                 
                 # Check all constraints
-                if (person_state['at_home'] and 
-                    not person_state['shower_taken_this_step'] and
+                if (not person_state['shower_taken_this_step'] and
                     person_state.get('daily_shower_count', 0) < 2 and  # Max 2 showers per person per day
                     person_state.get('last_shower_elapsed_hours', -5.0) >= (6.0 if person_state.get('daily_shower_count', 0) >= 1 else 0.0)):  # 6-hour cooldown before second shower
                     
@@ -1220,6 +1534,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             
             # Record event with comprehensive shower information
             shower_events.append({
+                'hour': self.hour_of_day,
                 'person_id': person_id,
                 'desired_temp': desired_temp,
                 'total_water_used': total_shower_water,  # Total water for shower (hot + cold)
@@ -1230,8 +1545,34 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                 'cold_water_temp': self.inlet_water_temp  # Cold water temperature used for mixing
             })
             
-            # Increment total shower counter
-            self.total_showers += 1
+            # Track shower for repeat workaround (with day information)
+            day_of_cycle = self.ppo_cycle_day
+            shower_data = {
+                'desired_temp': desired_temp,
+                'total_water_used': total_shower_water,
+                'hot_water_used': actual_hot_water_used,
+                'hot_water_ratio': hot_water_ratio,
+                'available_temp': actual_shower_temp,
+                'actual_temp': effective_shower_temp,
+                'cold_water_temp': self.inlet_water_temp
+            }
+            self.record_shower_event(person_id, day_of_cycle, self.hour_of_day, shower_data)
+            
+            self.shower_events_this_cycle.append({
+                'hour': self.hour_of_day,
+                'person_id': person_id,
+                'desired_temp': desired_temp,
+                'total_water_used': total_shower_water,
+                'hot_water_used': actual_hot_water_used,
+                'hot_water_ratio': hot_water_ratio,
+                'available_temp': actual_shower_temp,
+                'actual_temp': effective_shower_temp,
+                'cold_water_temp': self.inlet_water_temp
+            })
+            
+            # Increment total shower counter (only during first pass, not replays)
+            if not getattr(self, 'in_replay', False):
+                self.total_showers += 1
             
             # Update person state
             person_state = self.people_state[person_id]
@@ -1241,19 +1582,21 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             person_state['last_shower_elapsed_hours'] = 0.0  # Reset elapsed time since last shower
         
         # Check for deferred showers that should happen this hour
+        # IMPORTANT: Skip deferred shower processing during forced replay mode
+        # Deferred showers from repeat 0 are already captured in forced_shower_events
         deferred_to_shower = []
-        for person_id, deferred_hours in list(self.deferred_showers.items()):
-            if self.hour_of_day in deferred_hours:
-                deferred_to_shower.append(person_id)
-                self.deferred_showers[person_id].remove(self.hour_of_day)
+        if not self.forced_shower_events and not getattr(self, 'in_replay', False):
+            for person_id, deferred_hours in list(self.deferred_showers.items()):
+                if self.hour_of_day in deferred_hours:
+                    deferred_to_shower.append(person_id)
+                    self.deferred_showers[person_id].remove(self.hour_of_day)
         
         # Process deferred showers (they get priority since they were deferred)
         for person_id in deferred_to_shower:
             person_state = self.people_state[person_id]
             
             # Check if they can still shower
-            if (person_state['at_home'] and 
-                not person_state['shower_taken_this_step'] and
+            if (not person_state['shower_taken_this_step'] and
                 person_state.get('daily_shower_count', 0) < 2 and
                 person_state.get('last_shower_elapsed_hours', -5.0) >= 4.0):  # 4-hour cooldown (fixed)
                 
@@ -1292,6 +1635,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                     self._simulate_water_usage(actual_hot_water_used)
                     
                     shower_events.append({
+                        'hour': self.hour_of_day,
                         'person_id': person_id,
                         'desired_temp': desired_temp,
                         'total_water_used': total_shower_water,
@@ -1303,7 +1647,35 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                         'deferred': True  # Mark as deferred shower
                     })
                     
-                    self.total_showers += 1
+                    # Track deferred shower for repeat workaround (with day information)
+                    day_of_cycle = self.ppo_cycle_day
+                    shower_data = {
+                        'desired_temp': desired_temp,
+                        'total_water_used': total_shower_water,
+                        'hot_water_used': actual_hot_water_used,
+                        'hot_water_ratio': hot_water_ratio,
+                        'available_temp': actual_shower_temp,
+                        'actual_temp': effective_shower_temp,
+                        'cold_water_temp': self.inlet_water_temp
+                    }
+                    self.record_shower_event(person_id, day_of_cycle, self.hour_of_day, shower_data)
+                    
+                    self.shower_events_this_cycle.append({
+                        'hour': self.hour_of_day,
+                        'person_id': person_id,
+                        'desired_temp': desired_temp,
+                        'total_water_used': total_shower_water,
+                        'hot_water_used': actual_hot_water_used,
+                        'hot_water_ratio': hot_water_ratio,
+                        'available_temp': actual_shower_temp,
+                        'actual_temp': effective_shower_temp,
+                        'cold_water_temp': self.inlet_water_temp,
+                        'deferred': True
+                    })
+                    
+                    # Increment total shower counter (only during first pass, not replays)
+                    if not getattr(self, 'in_replay', False):
+                        self.total_showers += 1
                     
                     person_state['last_shower_hours'] = 0.0
                     person_state['shower_taken_this_step'] = True
@@ -1313,81 +1685,175 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # APPLIANCE LOADING: No appliances can be loaded during vacation (no one home)
         # This prevents the PPO model from starting appliances during vacation
         
+        # During forced replay: pre-clear blocking state if a forced load is due this step
+        # Different delay actions during replay can cause the appliance to still be running/cooling
+        # when the next forced load is scheduled. We must force-clear to maintain event timing.
+        if self.forced_appliance_loads:
+            day_of_cycle = self.ppo_cycle_day
+            for load in self.forced_appliance_loads:
+                if load['day'] == day_of_cycle and load['hour'] == self.hour_of_day:
+                    if load.get('appliance') == 'washer' and (self.washer_loaded or self.washer_running or self.washer_cooldown_hours > 0):
+                        self.washer_loaded = False
+                        self.washer_running = False
+                        self.washer_time_remaining = 0.0
+                        self.washer_cooldown_hours = 0.0
+                    elif load.get('appliance') == 'dishwasher' and (self.dishwasher_loaded or self.dishwasher_running or self.dishwasher_cooldown_hours > 0):
+                        self.dishwasher_loaded = False
+                        self.dishwasher_running = False
+                        self.dishwasher_time_remaining = 0.0
+                        self.dishwasher_cooldown_hours = 0.0
+        
         # Randomly load appliances with time-based probabilities (only when NOT on vacation)
         # WASHER: 20% between 5pm-10pm on weekdays, 25% between 9am-10pm on weekends
         # Cannot load if in cooldown period (3 hours after completion)
-        if not self.vacation_mode and not self.vacation_mode and not self.washer_loaded and not self.washer_running and self.washer_cooldown_hours <= 0:
-            washer_prob = 0.0
-            
-            if self.day_of_week < 5:  # Weekday (0-4 = Mon-Fri)
-                if 17 <= self.hour_of_day < 22:  # 5pm-10pm
-                    washer_prob = 0.20  # Increased from 0.198 (+1%)
-            else:  # Weekend (5-6 = Sat-Sun)
-                if 9 <= self.hour_of_day < 22:  # 9am-10pm
-                    washer_prob = 0.25  # Increased from 0.22 (+14%)
-            
-            # Only apply previous day adjustment if we're in the correct time window
-            if washer_prob > 0:
-                # Previous day washer adjustment
-                if self.washer_cycle_completed_yesterday:
-                    # Washer cycle completed yesterday: decrease probability to 10%
-                    washer_prob = 0.10
-                else:
-                    # No washer cycle yesterday: increase probability by 10%
-                    washer_prob *= 1.10
-            
-            if np.random.random() < washer_prob:
-                self.washer_loaded = True
-                self.washer_hours_loaded = 0.0
-                self.washer_load_price = self.electricity_prices[self.hour_of_day]
-                self.washer_started_before_peak = False
-                self.washer_scheduled_delay = 0  # Reset scheduled delay
-                self.washer_delay_set_this_step = False  # Reset flag - ready for new delay
-                # Increment total washer loads generated (only once per day)
-                if not self.washer_loaded_today:
-                    self.total_washer_loads += 1
-                    washer_load_generated = True  # Track that a load was generated
-                # Track that washer was loaded today
-                self.washer_loaded_today = True
+        if not self.vacation_mode and not self.washer_loaded_today and not self.washer_loaded and not self.washer_running and self.washer_cooldown_hours <= 0:
+            # Check if we should load at forced hour (for repeat workaround)
+            if self.forced_appliance_loads:
+                # Check if there's a forced washer load at this day/hour
+                day_of_cycle = self.ppo_cycle_day  # 0-7
+                forced_load = None
+                for load in self.forced_appliance_loads:
+                    if load.get('appliance') == 'washer' and load['day'] == day_of_cycle and load['hour'] == self.hour_of_day:
+                        forced_load = load
+                        break
+                
+                if forced_load:
+                    # Load washer at forced time
+                    if self.in_replay:
+                        # Record for replay verification
+                        if hasattr(self, 'replay_actual_events'):
+                            self.replay_actual_events['washer_loads'].append({
+                                'appliance': 'washer', 'day': day_of_cycle, 'hour': self.hour_of_day
+                            })
+                    self.washer_loaded = True
+                    self.washer_hours_loaded = 0.0
+                    self.washer_load_price = self.electricity_prices[self.hour_of_day]
+                    self.washer_started_before_peak = False
+                    self.washer_scheduled_delay = 0
+                    self.washer_delay_set_this_step = False
+                    self.washer_load_hour = self.hour_of_day
+                    if not self.washer_loaded_today:
+                        if not getattr(self, 'in_replay', False):
+                            self.total_washer_loads += 1
+                        washer_load_generated = True
+                    self.washer_loaded_today = True
+                # IMPORTANT: Do NOT run random generation code when in forced mode
+            elif not getattr(self, 'in_replay', False):
+                # Normal random mode - only run when NOT in forced mode and NOT in replay
+                washer_prob = 0.0
+                
+                if self.day_of_week < 5:  # Weekday (0-4 = Mon-Fri)
+                    if 17 <= self.hour_of_day < 22:  # 5pm-10pm
+                        washer_prob = 0.10  # Reduced from 0.20
+                else:  # Weekend (5-6 = Sat-Sun)
+                    if 9 <= self.hour_of_day < 22:  # 9am-10pm
+                        washer_prob = 0.12  # Reduced from 0.25
+                
+                # Only apply previous day adjustment if we're in the correct time window
+                if washer_prob > 0:
+                    # Previous day washer adjustment
+                    if self.washer_cycle_completed_yesterday:
+                        # Washer cycle completed yesterday: decrease probability to 10%
+                        washer_prob = 0.10
+                    else:
+                        # No washer cycle yesterday: increase probability by 10%
+                        washer_prob *= 1.10
+                
+                if np.random.random() < washer_prob:
+                    self.washer_loaded = True
+                    self.washer_hours_loaded = 0.0
+                    self.washer_load_price = self.electricity_prices[self.hour_of_day]
+                    self.washer_started_before_peak = False
+                    self.washer_scheduled_delay = 0  # Reset scheduled delay
+                    self.washer_delay_set_this_step = False  # Reset flag - ready for new delay
+                    # Store load time for deadline checking
+                    self.washer_load_hour = self.hour_of_day
+                    # Increment total washer loads generated (only once per day)
+                    if not self.washer_loaded_today:
+                        self.total_washer_loads += 1
+                        washer_load_generated = True  # Track that a load was generated
+                    # Track that washer was loaded today
+                    self.washer_loaded_today = True
+                    
+                    # Record this event for repeat workaround
+                    day_of_cycle = self.ppo_cycle_day
+                    self.record_appliance_load_event('washer', day_of_cycle, self.hour_of_day)
         
         # DISHWASHER: 30% between 8pm-11pm any day, 25% between 1pm-4pm on weekends
         # Deadline: If loaded 1-4pm on weekends, must start before 7pm
         #           If loaded 8pm-11pm, must start before 6am
         # Cannot load if in cooldown period (3 hours after completion)
-        if not self.vacation_mode and not self.vacation_mode and not self.dishwasher_loaded and not self.dishwasher_running and self.dishwasher_cooldown_hours <= 0:
-            dishwasher_prob = 0.0
-            
-            # Evening: 8pm-11pm any day
-            if 20 <= self.hour_of_day < 23:  # 8pm-11pm
-                dishwasher_prob = 0.30
-            
-            # Afternoon on weekends: 1pm-4pm
-            if self.day_of_week >= 5 and 13 <= self.hour_of_day < 16:  # 1pm-4pm on weekends
-                dishwasher_prob = 0.25
-            
-            # Previous day dishwasher adjustment
-            if self.dishwasher_cycle_completed_yesterday:
-                # Dishwasher cycle completed yesterday: decrease probability by 5%
-                dishwasher_prob *= 0.95
-            else:
-                # No dishwasher cycle yesterday: increase probability by 15%
-                dishwasher_prob *= 1.15
-            
-            if np.random.random() < dishwasher_prob:
-                self.dishwasher_loaded = True
-                self.dishwasher_hours_loaded = 0.0
-                self.dishwasher_load_price = self.electricity_prices[self.hour_of_day]
-                self.dishwasher_started_before_peak = False
-                self.dishwasher_scheduled_delay = 0  # Reset scheduled delay
-                self.dishwasher_delay_set_this_step = False  # Reset flag - ready for new delay
-                # Store load time for deadline checking
-                self.dishwasher_load_hour = self.hour_of_day
-                # Increment total dishwasher loads generated (only once per day)
-                if not self.dishwasher_loaded_today:
-                    self.total_dishwasher_loads += 1
-                    dishwasher_load_generated = True  # Track that a load was generated
-                # Track that dishwasher was loaded today
-                self.dishwasher_loaded_today = True
+        if not self.vacation_mode and not self.dishwasher_loaded_today and not self.dishwasher_loaded and not self.dishwasher_running and self.dishwasher_cooldown_hours <= 0:
+            # Check if we should load at forced hour (for repeat workaround)
+            if self.forced_appliance_loads:
+                # Check if there's a forced dishwasher load at this day/hour
+                day_of_cycle = self.ppo_cycle_day  # 0-7
+                forced_load = None
+                for load in self.forced_appliance_loads:
+                    if load.get('appliance') == 'dishwasher' and load['day'] == day_of_cycle and load['hour'] == self.hour_of_day:
+                        forced_load = load
+                        break
+                
+                if forced_load:
+                    # Load dishwasher at forced time
+                    if self.in_replay:
+                        # Record for replay verification
+                        if hasattr(self, 'replay_actual_events'):
+                            self.replay_actual_events['dishwasher_loads'].append({
+                                'appliance': 'dishwasher', 'day': day_of_cycle, 'hour': self.hour_of_day
+                            })
+                    self.dishwasher_loaded = True
+                    self.dishwasher_hours_loaded = 0.0
+                    self.dishwasher_load_price = self.electricity_prices[self.hour_of_day]
+                    self.dishwasher_started_before_peak = False
+                    self.dishwasher_scheduled_delay = 0
+                    self.dishwasher_delay_set_this_step = False
+                    self.dishwasher_load_hour = self.hour_of_day
+                    if not self.dishwasher_loaded_today:
+                        if not getattr(self, 'in_replay', False):
+                            self.total_dishwasher_loads += 1
+                        dishwasher_load_generated = True
+                    self.dishwasher_loaded_today = True
+                # IMPORTANT: Do NOT run random generation code when in forced mode
+            elif not getattr(self, 'in_replay', False):
+                # Normal random mode - only run when NOT in forced mode and NOT in replay
+                dishwasher_prob = 0.0
+                
+                # Evening: 8pm-11pm any day
+                if 20 <= self.hour_of_day < 23:  # 8pm-11pm
+                    dishwasher_prob = 0.15  # Reduced from 0.30
+                
+                # Afternoon on weekends: 1pm-4pm
+                if self.day_of_week >= 5 and 13 <= self.hour_of_day < 16:  # 1pm-4pm on weekends
+                    dishwasher_prob = 0.12  # Reduced from 0.25
+                
+                # Previous day dishwasher adjustment
+                if self.dishwasher_cycle_completed_yesterday:
+                    # Dishwasher cycle completed yesterday: decrease probability by 5%
+                    dishwasher_prob *= 0.95
+                else:
+                    # No dishwasher cycle yesterday: increase probability by 15%
+                    dishwasher_prob *= 1.15
+                
+                if np.random.random() < dishwasher_prob:
+                    self.dishwasher_loaded = True
+                    self.dishwasher_hours_loaded = 0.0
+                    self.dishwasher_load_price = self.electricity_prices[self.hour_of_day]
+                    self.dishwasher_started_before_peak = False
+                    self.dishwasher_scheduled_delay = 0  # Reset scheduled delay
+                    self.dishwasher_delay_set_this_step = False  # Reset flag - ready for new delay
+                    # Store load time for deadline checking
+                    self.dishwasher_load_hour = self.hour_of_day
+                    # Increment total dishwasher loads generated (only once per day)
+                    if not self.dishwasher_loaded_today:
+                        self.total_dishwasher_loads += 1
+                        dishwasher_load_generated = True  # Track that a load was generated
+                    # Track that dishwasher was loaded today
+                    self.dishwasher_loaded_today = True
+                    
+                    # Record this event for repeat workaround
+                    day_of_cycle = self.ppo_cycle_day
+                    self.record_appliance_load_event('dishwasher', day_of_cycle, self.hour_of_day)
                 
         return shower_events, appliance_events, washer_load_generated, dishwasher_load_generated
     
@@ -1466,7 +1932,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         
         Args:
             appliance_type: 'washer' or 'dishwasher'
-            delay_hours: Delay in hours (-1 to 18)
+            delay_hours: Delay in hours (0 to 7, where 0 = immediate start)
             current_hour: Current hour of day (0-23)
             electricity_price: Current electricity price ($/kWh)
             top_temp: Top tank temperature (°C)
@@ -1625,8 +2091,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         energy_used = power_levels[heating_action] / 1000.0  # kWh per hour (1 hour per step)
         electricity_price = self.electricity_prices[self.hour_of_day]
         energy_cost = energy_used * electricity_price
-        self.total_energy_cost += energy_cost
-        self.daily_cost_accumulator += energy_cost
+        if not getattr(self, 'in_replay', False):
+            self.total_energy_cost += energy_cost
+            self.daily_cost_accumulator += energy_cost
         
         reward_components['energy'] = -energy_cost
         
@@ -1645,21 +2112,18 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             shower_multiplier = 0.1  # No appliances loaded
         
         for event in shower_events:
-            temp_diff = event['actual_temp'] - event['desired_temp']  # Signed difference
+            temp_diff = event['actual_temp'] - event['desired_temp']  + 2 # Signed difference
             
             if temp_diff >= 0:  # Water is at or above desired temperature
                 comfort_reward += 10.0 * shower_multiplier  
             else:  # Water is below desired temperature (COLD SHOWER)
                 # QUADRATIC PENALTY for cold showers (much stronger penalty)
-                if temp_diff >= -1.0:  # Within 1°C below desired
-                    # Quadratic penalty: -|temp_diff|^2 * 1.0
-                    comfort_reward -= (abs(temp_diff) ** 2) * 1.0 * shower_multiplier
-                elif temp_diff >= -2.0:  # 1-2°C below desired
-                    # Quadratic penalty: -|temp_diff|^2 * 1.25
-                    comfort_reward -= (abs(temp_diff) ** 2) * 1.25 * shower_multiplier
-                else:  # More than 2°C below desired (SEVERE COLD SHOWER)
-                    # Quadratic penalty: -|temp_diff|^2 * 1.5 (very strong)
-                    comfort_reward -= (abs(temp_diff) ** 2) * 1.5 * shower_multiplier
+                # 2x penalty if we're in repeat mode due to shower
+                penalty_multiplier = 2.0 if getattr(self, 'in_repeat_due_to_shower', False) else 1.0
+                
+                # Quadratic penalty: -|temp_diff|^2 * shower_multiplier * penalty_multiplier
+                comfort_reward -= (abs(temp_diff) ** 2) * shower_multiplier * penalty_multiplier
+                if not getattr(self, 'in_replay', False):
                     self.comfort_violations += 1
                 
         reward_components['comfort'] = comfort_reward
@@ -1748,7 +2212,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # When one appliance starts with cold water while the other is loaded,
         # apply 10x multiplier to the existing cold start penalty
         top_temp = np.mean(self.layer_temps[-2:])
-        cold_temp_threshold = 54.0  # Below this is considered "cold"
+        cold_temp_threshold = 56.0  
         
         # Washer starting with cold water while dishwasher is loaded
         if washer_started and self.dishwasher_loaded and top_temp < cold_temp_threshold:
@@ -1810,11 +2274,16 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                 appliance_reward -= 4.0  # Washer starts after dishwasher (penalize)
         
         # Signal 2: At actual start time — penalize if both running simultaneously
+        # Also track simultaneous start for metrics
         if washer_started and self.dishwasher_running:
             appliance_reward -= 8.0  # Washer started while dishwasher already running
             self.simultaneous_start_today = True  # Mark simultaneous start
         if dishwasher_started and self.washer_running:
             appliance_reward -= 8.0  # Dishwasher started while washer already running
+            self.simultaneous_start_today = True  # Mark simultaneous start
+        
+        # Signal 3: Both started this step (neither was running before)
+        if washer_started and dishwasher_started:
             self.simultaneous_start_today = True  # Mark simultaneous start
                 
         reward_components['appliances'] = appliance_reward
@@ -1827,19 +2296,19 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         is_daytime = (0 <= self.hour_of_day < 3) or (6 <= self.hour_of_day < 24)
         is_nighttime = 3 <= self.hour_of_day < 6
         
-        # LARGE PENALTY for temperatures exceeding 60°C (safety/efficiency)
-        if avg_temp > 60:
-            excess_temp = avg_temp - 60
-            efficiency_reward -= (excess_temp ** 1.5) * 2.0
+        # LARGE PENALTY for temperatures exceeding 62°C (safety/efficiency)
+        if avg_temp > 64:
+            excess_temp = avg_temp - 64
+            efficiency_reward -= (excess_temp ** 1.5)
         if is_daytime:
             # DAYTIME (midnight-3 AM, 6 AM-midnight): Maintain optimal temperature
-            # Goal: 53°C
-            temp_goal = 53
+            # Goal: 58°C
+            temp_goal = 58
             efficiency_reward += 20 - abs(avg_temp - temp_goal)
         elif is_nighttime:
             # NIGHTTIME (3 AM to 6 AM): Lower goal temperature
-            # Goal: 43°C (10°C lower than daytime)
-            temp_goal = 43
+            # Goal: 50°C (10°C lower than daytime)
+            temp_goal = 50
             efficiency_reward += 20 - abs(avg_temp - temp_goal)
             
         reward_components['efficiency'] = efficiency_reward
@@ -1847,13 +2316,11 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # 5. Smart scheduling bonus - ENHANCED with specific appliance time windows
         scheduling_bonus = 0.0
         
-        # Off-peak heating bonus (price = $0.24/kWh) - positive, scale x1
-        if electricity_price <= 0.24 and heating_action > 0:
-            scheduling_bonus += heating_action * 2.0  # Reduced from 2.0
-            
-        # Peak avoidance bonus (price = $0.40/kWh) - positive, scale x1
-        if electricity_price >= 0.40 and heating_action == 0:
-            scheduling_bonus += 10.0
+        # Off-peak heating bonus (price <= $0.30/kWh) - positive, scale x1
+        if electricity_price <= 0.30:
+            scheduling_bonus += heating_action * 2.0
+        else:
+            scheduling_bonus += 10.0 - 5.0 * heating_action
         
         # Note: Appliance-specific scheduling bonuses are now handled in timing_window_bonus
         # which is called when appliances actually start
@@ -1925,13 +2392,13 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         
         # 6.5. APPLIANCE MIXING EFFICIENCY PENALTY - Quadratic penalty for temperature difference
         # Only applied when NOT in vacation mode
-        # Penalizes when top temperature is far from 54°C (appliance optimal temp)
+        # Penalizes when top temperature is far from 62°C (appliance optimal temp)
         # Also proportional to cold water input temperature difference
         mixing_efficiency_penalty = 0.0
         
         if not self.vacation_mode:
             top_temp = np.mean(self.layer_temps[-2:])
-            target_temp = 60.0  # Appliance optimal temperature
+            target_temp = 62.0  # Appliance optimal temperature
             cold_water_temp = self.inlet_water_temp
             
             # Calculate temperature difference from target (54°C)
@@ -1993,12 +2460,15 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         return total_reward, reward_components
         
     def save_ppo_snapshot(self):
-        """Save environment state at start of PPO cycle for replay."""
+        """Save environment state at start of PPO cycle for replay.
+        Also captures all event timings (showers, appliance loads) for deterministic replay."""
+        import torch
         self.ppo_snapshot = {
             'current_step': self.current_step,
             'layer_temps': self.layer_temps.copy(),
             'np_random_state': np.random.get_state(),
             'py_random_state': random.getstate(),
+            'torch_random_state': torch.random.get_rng_state(),
             'shower_taken_yesterday': {pid: self.people_state[pid].get('shower_taken_yesterday', False) for pid in range(self.num_people)},
             'washer_loaded_yesterday': self.washer_loaded_yesterday if hasattr(self, 'washer_loaded_yesterday') else False,
             'dishwasher_loaded_yesterday': self.dishwasher_loaded_yesterday if hasattr(self, 'dishwasher_loaded_yesterday') else False,
@@ -2011,6 +2481,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             'washer_frozen_delay': self.washer_frozen_delay,
             'washer_cooldown_hours': self.washer_cooldown_hours,
             'washer_cycle_completed_yesterday': self.washer_cycle_completed_yesterday,
+            'washer_load_price': self.washer_load_price if hasattr(self, 'washer_load_price') else None,
+            'washer_load_hour': self.washer_load_hour if hasattr(self, 'washer_load_hour') else None,
+            'washer_started_before_peak': self.washer_started_before_peak if hasattr(self, 'washer_started_before_peak') else False,
             'dishwasher_loaded': self.dishwasher_loaded,
             'dishwasher_running': self.dishwasher_running,
             'dishwasher_hours_loaded': self.dishwasher_hours_loaded,
@@ -2020,6 +2493,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             'dishwasher_frozen_delay': self.dishwasher_frozen_delay,
             'dishwasher_cooldown_hours': self.dishwasher_cooldown_hours,
             'dishwasher_cycle_completed_yesterday': self.dishwasher_cycle_completed_yesterday,
+            'dishwasher_load_price': self.dishwasher_load_price if hasattr(self, 'dishwasher_load_price') else None,
+            'dishwasher_load_hour': self.dishwasher_load_hour if hasattr(self, 'dishwasher_load_hour') else None,
+            'dishwasher_started_before_peak': self.dishwasher_started_before_peak if hasattr(self, 'dishwasher_started_before_peak') else False,
             'people_state': {pid: dict(self.people_state[pid]) for pid in range(self.num_people)},
             'washer_loaded_today': self.washer_loaded_today,
             'dishwasher_loaded_today': self.dishwasher_loaded_today,
@@ -2032,11 +2508,22 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             'prev_dishwasher_loaded': self.prev_dishwasher_loaded,
             'hour_of_day': self.hour_of_day,
             'day_of_week': self.day_of_week,
+            'ppo_cycle_day': self.ppo_cycle_day if hasattr(self, 'ppo_cycle_day') else 0,
             'day_of_year': self.day_of_year,
             'year': self.year,
             'ambient_temp': self.ambient_temp,
             'inlet_water_temp': self.inlet_water_temp,
             'daily_avg_temp': self.daily_avg_temp,
+            'vacation_mode': self.vacation_mode,
+            'vacation_type': self.vacation_type,
+            'hours_until_return': self.hours_until_return,
+            'vacation_just_started': self.vacation_just_started,
+            'vacation_just_ended': self.vacation_just_ended,
+            '_prev_vacation_mode': self._prev_vacation_mode,
+            'deferred_showers': dict(self.deferred_showers) if hasattr(self, 'deferred_showers') else {},
+            # Temperature model internal state (critical for deterministic replay)
+            'temp_model_current_day': self.temp_model.current_day,
+            'temp_model_daily_avg_temp': self.temp_model.daily_avg_temp,
         }
 
     def restore_ppo_snapshot(self):
@@ -2048,6 +2535,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.layer_temps = s['layer_temps'].copy()
         np.random.set_state(s['np_random_state'])
         random.setstate(s['py_random_state'])
+        
         for pid in range(self.num_people):
             self.people_state[pid] = dict(s['people_state'][pid])
             if 'shower_taken_yesterday' in s:
@@ -2063,6 +2551,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.washer_frozen_delay = s['washer_frozen_delay']
         self.washer_cooldown_hours = s['washer_cooldown_hours']
         self.washer_cycle_completed_yesterday = s['washer_cycle_completed_yesterday']
+        self.washer_load_price = s.get('washer_load_price', None)
+        self.washer_load_hour = s.get('washer_load_hour', None)
+        self.washer_started_before_peak = s.get('washer_started_before_peak', False)
         self.dishwasher_loaded = s['dishwasher_loaded']
         self.dishwasher_running = s['dishwasher_running']
         self.dishwasher_hours_loaded = s['dishwasher_hours_loaded']
@@ -2072,6 +2563,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.dishwasher_frozen_delay = s['dishwasher_frozen_delay']
         self.dishwasher_cooldown_hours = s['dishwasher_cooldown_hours']
         self.dishwasher_cycle_completed_yesterday = s['dishwasher_cycle_completed_yesterday']
+        self.dishwasher_load_price = s.get('dishwasher_load_price', None)
+        self.dishwasher_load_hour = s.get('dishwasher_load_hour', None)
+        self.dishwasher_started_before_peak = s.get('dishwasher_started_before_peak', False)
         self.washer_loaded_today = s['washer_loaded_today']
         self.dishwasher_loaded_today = s['dishwasher_loaded_today']
         self.simultaneous_start_today = s['simultaneous_start_today']
@@ -2083,11 +2577,46 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.prev_dishwasher_loaded = s['prev_dishwasher_loaded']
         self.hour_of_day = s['hour_of_day']
         self.day_of_week = s['day_of_week']
+        self.ppo_cycle_day = s.get('ppo_cycle_day', 0)
         self.day_of_year = s['day_of_year']
         self.year = s['year']
         self.ambient_temp = s['ambient_temp']
         self.inlet_water_temp = s['inlet_water_temp']
         self.daily_avg_temp = s['daily_avg_temp']
+        self.vacation_mode = s['vacation_mode']
+        self.vacation_type = s['vacation_type']
+        self.hours_until_return = s['hours_until_return']
+        self.vacation_just_started = s['vacation_just_started']
+        self.vacation_just_ended = s['vacation_just_ended']
+        self._prev_vacation_mode = s['_prev_vacation_mode']
+        
+        # Restore deferred showers queue
+        if 'deferred_showers' in s:
+            self.deferred_showers = defaultdict(list, s['deferred_showers'])
+        else:
+            self.deferred_showers = defaultdict(list)
+        
+        # Restore temperature model internal state (critical for deterministic replay)
+        if 'temp_model_current_day' in s:
+            self.temp_model.current_day = s['temp_model_current_day']
+            self.temp_model.daily_avg_temp = s['temp_model_daily_avg_temp']
+        
+        # Reset forced shower index for new replay cycle
+        self.forced_shower_index = 0
+        
+        # Reset step index for random state tracking
+        self.current_step_index = 0
+        
+        # Reset shower events tracking for new replay cycle
+        self.shower_events_this_cycle = []
+        
+        # Initialize replay verification log for this cycle
+        self.replay_actual_events = {
+            'washer_loads': [],
+            'dishwasher_loads': [],
+            'shower_events': []
+        }
+        
         # Reset cold event flags for the new replay cycle
         self.cold_event_in_ppo_cycle = False
         self.cold_shower_in_ppo_cycle = False
@@ -2096,34 +2625,60 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         # Reset shortfall for new replay cycle (will be updated if cold event occurs)
         self.cold_shower_temp_shortfall = 0.0
         self.steps_since_ppo_update = 0
+        
+        # Reset category-specific worst cold event tracking for the new replay cycle
+        self.worst_washer_cold_type = 'none'
+        self.worst_washer_cold_shortfall = 0.0
+        self.worst_washer_cold_temp = 0.0
+        self.worst_washer_cold_hour = 0
+        self.worst_washer_cold_delay = 0
+        
+        self.worst_dishwasher_cold_type = 'none'
+        self.worst_dishwasher_cold_shortfall = 0.0
+        self.worst_dishwasher_cold_temp = 0.0
+        self.worst_dishwasher_cold_hour = 0
+        self.worst_dishwasher_cold_delay = 0
+        
+        self.worst_shower_cold_type = 'none'
+        self.worst_shower_cold_shortfall = 0.0
+        self.worst_shower_cold_temp = 0.0
+        self.worst_shower_cold_hour = 0
+        self.worst_shower_cold_delay = 0
+        
+        # Reset persistent rollout state for the new replay cycle
+        # These are used by the callback to decide if repeats are needed
+        self.cold_event_in_ppo_rollout = False
+        self.cold_shower_in_ppo_rollout = False
+        self.washer_cold_event_in_ppo_rollout = False
+        self.dishwasher_cold_event_in_ppo_rollout = False
+        self.cold_shower_temp_shortfall_rollout = 0.0
+        
+        # Reset in_replay flag for new repeat
+        # This ensures the first step of the new repeat uses repeat 0 temperatures
+        self.in_replay = False
+        
         return True
 
     def step(self, action) -> Tuple[np.ndarray, float, bool, bool, Dict]:
         """Execute one time step with CORRECT ORDER OF OPERATIONS"""
+        # CRITICAL: Save/restore random state BEFORE ANY random calls
+        # This must happen before _check_vacation_status() and any other operations
+        if self.replay_mode and hasattr(self, 'in_replay'):
+            if not self.in_replay:
+                # Repeat 0: Save random states at the VERY START of step
+                self.repeat_0_random_states.append((random.getstate(), np.random.get_state()))
+            else:
+                # Repeat N: Restore random state from repeat 0 BEFORE any operations
+                if self.current_step_index < len(self.repeat_0_random_states):
+                    py_state, np_state = self.repeat_0_random_states[self.current_step_index]
+                    random.setstate(py_state)
+                    np.random.set_state(np_state)
+                self.current_step_index += 1
+        
         # UPDATE VACATION STATUS FIRST (before any heating control decisions)
         self._check_vacation_status()
         
-        # PPO-Update-Granularity: Save snapshot at PPO update boundary (every 256 steps)
-        if self.replay_mode and not self.vacation_mode:
-            if self.current_step % 256 == 0:
-                # Save previous cycle's cold event flags before clearing
-                self.prev_cycle_cold_event = self.cold_event_in_ppo_cycle
-                self.prev_cycle_cold_shower = self.cold_shower_in_ppo_cycle
-                self.prev_cycle_washer_cold = self.washer_cold_event_in_ppo_cycle
-                self.prev_cycle_dishwasher_cold = self.dishwasher_cold_event_in_ppo_cycle
-                self.prev_cycle_shortfall = self.cold_shower_temp_shortfall
-                self.prev_cycle_hour = self.hour_of_day
-                if self.prev_cycle_cold_event:
-                    print(f"[PPO BOUNDARY] Saving prev_cycle_cold_event=True, shower={self.prev_cycle_cold_shower}, shortfall={self.prev_cycle_shortfall:.2f}°C", flush=True)
-                
-                if not self.in_replay:
-                    # Only increment and save snapshot on original cycles, not replays
-                    self.ppo_update_count += 1
-                    self.save_ppo_snapshot()
-                    # DO NOT clear cold event flags here - they should persist until replay is triggered
-                    # Flags will be cleared only when: (1) cold event is fixed, or (2) max repeats reached
-                # During replays, do NOT clear cold event flags - we need to detect if they occur again
-                self.steps_since_ppo_update = 0
+        # No snapshot saving in step function - it's handled by the callback
         
         # Parse multi-discrete action
         heating_action = action[0]  # 0-4: heating level
@@ -2302,8 +2857,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.washer_delay_set_this_step = False  # Reset flag
             washer_started_this_step = True
             
-            # Increment total washer cycle counter
-            self.total_washer_cycles += 1
+            # Increment total washer cycle counter (only during first pass, not replays)
+            if not getattr(self, 'in_replay', False):
+                self.total_washer_cycles += 1
             
             # WASHER WATER MIXING: Calculate actual hot water usage
             # Washer mixes cold water with hot water to reach desired temperature
@@ -2351,8 +2907,9 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.dishwasher_delay_set_this_step = False  # Reset flag
             dishwasher_started_this_step = True
             
-            # Increment total dishwasher cycle counter
-            self.total_dishwasher_cycles += 1
+            # Increment total dishwasher cycle counter (only during first pass, not replays)
+            if not getattr(self, 'in_replay', False):
+                self.total_dishwasher_cycles += 1
             
             # DISHWASHER WATER MIXING: Calculate actual hot water usage
             # Dishwasher mixes cold water with hot water to reach desired temperature
@@ -2394,15 +2951,22 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                     self.cold_event_in_ppo_cycle = True
                     self.cold_shower_in_ppo_cycle = True  # Shower cold event
                     # Track temperature shortfall for this cold shower
-                    self.cold_shower_temp_shortfall = event.get('desired_temp', 0) - event.get('actual_temp', 999)
+                    shortfall = event.get('desired_temp', 0) - event.get('actual_temp', 999)
+                    self.cold_shower_temp_shortfall = shortfall
                     # Also update persistent rollout state
                     self.cold_event_in_ppo_rollout = True
                     self.cold_shower_in_ppo_rollout = True
                     self.cold_shower_temp_shortfall_rollout = self.cold_shower_temp_shortfall
-                    if self.replay_mode:
-                        print(f"[COLD SHOWER DETECTED] Hour={self.hour_of_day}, Shortfall={self.cold_shower_temp_shortfall:.2f}°C, in_replay={self.in_replay}", flush=True)
-                        if self.in_replay:
-                            print(f"COLD SHOWER REPEAT: Iter={self.ppo_update_count}, Hour={self.hour_of_day}, Repeat={self.replay_repeat_count}, TempShortfall={self.cold_shower_temp_shortfall:.2f}°C", flush=True)
+                    
+                    # Track worst cold event by category (shower)
+                    # Always update when a shower cold event occurs (not just when it's the worst)
+                    if self.worst_shower_cold_type == 'none' or shortfall > self.worst_shower_cold_shortfall:
+                        self.worst_shower_cold_type = 'shower'
+                        self.worst_shower_cold_shortfall = shortfall
+                        self.worst_shower_cold_temp = event.get('actual_temp', 999)
+                        self.worst_shower_cold_hour = self.ppo_cycle_day * 24 + self.hour_of_day
+                        self.worst_shower_cold_delay = 0  # Showers don't have delay
+                    
             # Check washer start for cold water (< 54°C)
             if washer_started_this_step:
                 if washer_water_temp_at_start < 54.0:
@@ -2411,6 +2975,17 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                     # Also update persistent rollout state
                     self.cold_event_in_ppo_rollout = True
                     self.washer_cold_event_in_ppo_rollout = True
+                    
+                    shortfall = 54.0 - washer_water_temp_at_start
+                    
+                    # Track worst cold event by category (washer)
+                    # Always update when a washer cold event occurs (not just when it's the worst)
+                    if self.worst_washer_cold_type == 'none' or shortfall > self.worst_washer_cold_shortfall:
+                        self.worst_washer_cold_type = 'washer'
+                        self.worst_washer_cold_shortfall = shortfall
+                        self.worst_washer_cold_temp = washer_water_temp_at_start
+                        self.worst_washer_cold_hour = self.ppo_cycle_day * 24 + self.hour_of_day
+                        self.worst_washer_cold_delay = self.washer_frozen_delay if hasattr(self, 'washer_frozen_delay') else 0
             # Check dishwasher start for cold water (< 49°C)
             if dishwasher_started_this_step:
                 if dishwasher_water_temp_at_start < 49.0:
@@ -2419,6 +2994,19 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                     # Also update persistent rollout state
                     self.cold_event_in_ppo_rollout = True
                     self.dishwasher_cold_event_in_ppo_rollout = True
+                    
+                    shortfall = 49.0 - dishwasher_water_temp_at_start
+                    
+                    # Track worst cold event by category (dishwasher)
+                    
+                    # Track worst cold event by category (dishwasher)
+                    # Always update when a dishwasher cold event occurs (not just when it's the worst)
+                    if self.worst_dishwasher_cold_type == 'none' or shortfall > self.worst_dishwasher_cold_shortfall:
+                        self.worst_dishwasher_cold_type = 'dishwasher'
+                        self.worst_dishwasher_cold_shortfall = shortfall
+                        self.worst_dishwasher_cold_temp = dishwasher_water_temp_at_start
+                        self.worst_dishwasher_cold_hour = self.ppo_cycle_day * 24 + self.hour_of_day
+                        self.worst_dishwasher_cold_delay = self.dishwasher_frozen_delay if hasattr(self, 'dishwasher_frozen_delay') else 0
         
         # Detect load transitions (False -> True = new load created)
         # This is used for accurate load counting in evaluation
@@ -2437,15 +3025,16 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.prev_washer_loaded = self.washer_loaded
         self.prev_dishwasher_loaded = self.dishwasher_loaded
         
-        # Track temperatures (cumulative for averaging)
+        # Track temperatures (cumulative for averaging) - only during first pass, not replays
         avg_tank_temp = np.mean(self.layer_temps)
         top_tank_temp = np.mean(self.layer_temps[-2:])
         bottom_tank_temp = np.mean(self.layer_temps[:2])
         
-        self.total_avg_temp_sum += avg_tank_temp
-        self.total_top_temp_sum += top_tank_temp
-        self.total_bottom_temp_sum += bottom_tank_temp
-        self.total_temp_samples += 1
+        if not getattr(self, 'in_replay', False):
+            self.total_avg_temp_sum += avg_tank_temp
+            self.total_top_temp_sum += top_tank_temp
+            self.total_bottom_temp_sum += bottom_tank_temp
+            self.total_temp_samples += 1
         
         # Calculate reward
         reward, reward_components = self._calculate_reward(actions, shower_events, appliance_events)
@@ -2561,6 +3150,10 @@ class SmartHomeWaterHeaterEnv(gym.Env):
         self.hour_of_day = (self.hour_of_day + 1) % 24
         
         if self.hour_of_day == 0:  # New day
+            # Increment ppo_cycle_day when transitioning to a new day
+            # This ensures ppo_cycle_day stays 0-7 throughout the rollout
+            self.ppo_cycle_day = (self.ppo_cycle_day + 1) % 8
+            
             # Update previous day appliance status
             # Note: These flags are set based on whether a cycle was COMPLETED yesterday
             # They will be updated at the end of today when we know if cycles completed
@@ -2570,16 +3163,18 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.dishwasher_cycle_completed_yesterday = False
             
             # Check if simultaneous start happened yesterday and increment counter
-            if self.simultaneous_start_today:
-                self.total_simultaneous_start_days += 1
-            
-            # Track days when both appliances were loaded
-            if self.washer_loaded_today and self.dishwasher_loaded_today:
-                self.total_both_loaded_days += 1
-                # Track if dishwasher started before washer (only when both started)
-                if self.washer_started_today and self.dishwasher_started_today:
-                    if self.dishwasher_start_hour_today < self.washer_start_hour_today:
-                        self.total_dishwasher_before_washer_days += 1
+            # Only count stats during first pass, not replays
+            if not getattr(self, 'in_replay', False):
+                if self.simultaneous_start_today:
+                    self.total_simultaneous_start_days += 1
+                
+                # Track days when both appliances were loaded
+                if self.washer_loaded_today and self.dishwasher_loaded_today:
+                    self.total_both_loaded_days += 1
+                    # Track if dishwasher started before washer (only when both started)
+                    if self.washer_started_today and self.dishwasher_started_today:
+                        if self.dishwasher_start_hour_today < self.washer_start_hour_today:
+                            self.total_dishwasher_before_washer_days += 1
             
             # Reset simultaneous start flag for new day
             self.simultaneous_start_today = False
@@ -2588,24 +3183,26 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             self.washer_start_hour_today = -1
             self.dishwasher_start_hour_today = -1
             
-            # Increment total days counter
-            self.total_days += 1
+            # Increment total days counter (only during first pass, not replays)
+            if not getattr(self, 'in_replay', False):
+                self.total_days += 1
             
-            # Increment non-vacation days counter (only if not on vacation)
-            if not self.vacation_mode and not self.vacation_mode:
+            # Increment non-vacation days counter (only if not on vacation and not replay)
+            if not self.vacation_mode and not getattr(self, 'in_replay', False):
                 self.non_vacation_days += 1
             
-            # Update running average of daily electrical cost
-            self.total_steps += 1
-            if self.total_steps == 1:
-                # First day
-                self.running_avg_daily_cost = self.daily_cost_accumulator
-            else:
-                # Running average: (old_avg * (n-1) + new_value) / n
-                self.running_avg_daily_cost = (
-                    (self.running_avg_daily_cost * (self.total_steps - 1) + self.daily_cost_accumulator) 
-                    / self.total_steps
-                )
+            # Update running average of daily electrical cost (only during first pass)
+            if not getattr(self, 'in_replay', False):
+                self.total_steps += 1
+                if self.total_steps == 1:
+                    # First day
+                    self.running_avg_daily_cost = self.daily_cost_accumulator
+                else:
+                    # Running average: (old_avg * (n-1) + new_value) / n
+                    self.running_avg_daily_cost = (
+                        (self.running_avg_daily_cost * (self.total_steps - 1) + self.daily_cost_accumulator) 
+                        / self.total_steps
+                    )
             
             # Reset daily accumulator for new day
             self.daily_cost_accumulator = 0.0
@@ -2619,11 +3216,53 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                 self.year += 1
                 # Day of week automatically continues (Dec 31 + 1 = Jan 1 next year)
         
+        # Check if we should set in_replay flag BEFORE temperature logic
+        # This ensures temperatures are appended to the correct list
+        if getattr(self, '_set_in_replay_next_step', False):
+            self.in_replay = True
+            self._set_in_replay_next_step = False
+        
         # Update temperatures using San Jose temperature model
-        temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
-        self.ambient_temp = temps['ambient_temp']
-        self.inlet_water_temp = temps['inlet_water_temp']
-        self.daily_avg_temp = temps['daily_avg_temp']
+        # BUT: During repeats, use saved temperatures from repeat 0 instead of regenerating with noise
+        if self.replay_mode and hasattr(self, 'in_replay') and self.in_replay:
+            # Repeat N: Use saved temperatures from repeat 0
+            if len(self.repeat_0_temperatures) > 0:
+                step_index = len(self.current_repeat_temperatures)
+                if step_index < len(self.repeat_0_temperatures):
+                    # Use saved temperatures directly - skip temp_model.update()
+                    saved_ambient, saved_inlet = self.repeat_0_temperatures[step_index]
+                    self.ambient_temp = saved_ambient
+                    self.inlet_water_temp = saved_inlet
+                    # Still need daily_avg_temp from the model
+                    temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
+                    self.daily_avg_temp = temps['daily_avg_temp']
+                else:
+                    # Fallback: use normal temperature model if we run out of saved temperatures
+                    temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
+                    self.ambient_temp = temps['ambient_temp']
+                    self.inlet_water_temp = temps['inlet_water_temp']
+                    self.daily_avg_temp = temps['daily_avg_temp']
+            else:
+                # No saved temperatures yet, use normal model
+                temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
+                self.ambient_temp = temps['ambient_temp']
+                self.inlet_water_temp = temps['inlet_water_temp']
+                self.daily_avg_temp = temps['daily_avg_temp']
+        else:
+            # Repeat 0: Use normal temperature model and save temperatures
+            temps = self.temp_model.update(self.day_of_year, self.hour_of_day)
+            self.ambient_temp = temps['ambient_temp']
+            self.inlet_water_temp = temps['inlet_water_temp']
+            self.daily_avg_temp = temps['daily_avg_temp']
+        
+        # Temperature tracking for repeat verification
+        if self.replay_mode and hasattr(self, 'in_replay'):
+            if not self.in_replay:
+                # Repeat 0: Save temperatures
+                self.repeat_0_temperatures.append((self.ambient_temp, self.inlet_water_temp))
+            else:
+                # Repeat N: Track temperatures (already forced above)
+                self.current_repeat_temperatures.append((self.ambient_temp, self.inlet_water_temp))
         
         # Handle year transition - regenerate vacations for new year
         if self.day_of_year == 1 and self.hour_of_day == 0:
@@ -2651,7 +3290,7 @@ class SmartHomeWaterHeaterEnv(gym.Env):
             if self.dishwasher_time_remaining <= 0:
                 self.dishwasher_running = False
                 self.dishwasher_time_remaining = 0.0
-                self.dishwasher_load_hour = None  # Reset load hour after completion
+                # Don't reset dishwasher_load_hour - we need it for repeats!
                 self.dishwasher_cycle_completed_yesterday = True  # Mark cycle as completed for next day
                 # Start 3-hour cooldown after completion
                 self.dishwasher_cooldown_hours = 3.0
@@ -2683,14 +3322,3 @@ class SmartHomeWaterHeaterEnv(gym.Env):
                 person_state['last_shower_elapsed_hours'] = person_state.get('last_shower_elapsed_hours', 0.0) + 1.0
             else:
                 person_state['shower_taken_this_step'] = False
-                
-            # Update home/away status
-            if self.vacation_mode:
-                # During vacation/Thanksgiving, people are away
-                person_state['at_home'] = False
-            else:
-                # Random chance of being away during work hours
-                if 8 <= self.hour_of_day <= 17 and self.day_of_week < 5:
-                    person_state['at_home'] = np.random.random() > 0.3  # 70% chance away
-                else:
-                    person_state['at_home'] = np.random.random() > 0.1  # 90% chance home

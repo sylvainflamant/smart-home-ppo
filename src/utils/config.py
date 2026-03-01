@@ -42,7 +42,7 @@ def get_default_config() -> Dict[str, Any]:
             'ambient_temp': 20.0,
             'heating_power': 4000,
             'heat_loss_coeff': 0.02,
-            'max_steps': 168
+            'max_steps': 192
         },
         'agent': {
             'learning_rate': 3e-4,

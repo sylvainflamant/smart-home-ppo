@@ -23,6 +23,9 @@ sys.path.insert(0, 'src')
 import torch
 torch.cuda.is_available = lambda: False
 
+import random
+import numpy as np
+from datetime import datetime
 from environment.smart_home_water_env import SmartHomeWaterHeaterEnv
 from stable_baselines3 import PPO
 from stable_baselines3.ppo import MlpPolicy
@@ -217,7 +220,20 @@ class NonSmartTank:
             if self.washer_loaded:
                 washer_started = True
                 washer_water_temp = self.get_top_temp()
-                self.simulate_water_usage(50, inlet_temp)
+                # Use same water amount as smart system (70L total) with mixing
+                total_washer_water = 70
+                desired_washer_temp = 54.0  # Same optimal temp as smart system
+                if washer_water_temp > desired_washer_temp:
+                    temp_diff = washer_water_temp - inlet_temp
+                    if temp_diff > 0.1:
+                        hot_ratio = (desired_washer_temp - inlet_temp) / temp_diff
+                        hot_ratio = max(0.0, min(1.0, hot_ratio))
+                    else:
+                        hot_ratio = 1.0
+                    actual_hot = total_washer_water * hot_ratio
+                else:
+                    actual_hot = float(total_washer_water)
+                self.simulate_water_usage(actual_hot, inlet_temp)
                 self.washer_loaded = False
             
             if dishwasher_load_transition:
@@ -226,7 +242,20 @@ class NonSmartTank:
             if self.dishwasher_loaded:
                 dishwasher_started = True
                 dishwasher_water_temp = self.get_top_temp()
-                self.simulate_water_usage(15, inlet_temp)
+                # Use same water amount as smart system (16L total) with mixing
+                total_dw_water = 16
+                desired_dw_temp = 49.0  # Same optimal temp as smart system
+                if dishwasher_water_temp > desired_dw_temp:
+                    temp_diff = dishwasher_water_temp - inlet_temp
+                    if temp_diff > 0.1:
+                        hot_ratio = (desired_dw_temp - inlet_temp) / temp_diff
+                        hot_ratio = max(0.0, min(1.0, hot_ratio))
+                    else:
+                        hot_ratio = 1.0
+                    actual_hot = total_dw_water * hot_ratio
+                else:
+                    actual_hot = float(total_dw_water)
+                self.simulate_water_usage(actual_hot, inlet_temp)
                 self.dishwasher_loaded = False
         
         power_levels = [0, 1000, 2000, 3000, 4000]
@@ -281,7 +310,7 @@ class ProgressReportCallback(BaseCallback):
     All metrics captured during training steps (no separate evaluation)."""
     
     def __init__(self, num_iterations, short_report_interval=10, long_report_interval=50,
-                 steps_per_iteration=168, checkpoint_interval=1000,
+                 steps_per_iteration=192, checkpoint_interval=1000,
                  thr_normal=50.0, thr_vacation=20.0, base_lr=0.0003,
                  n_repeats=0, verbose=0):
         super().__init__(verbose)
@@ -316,6 +345,48 @@ class ProgressReportCallback(BaseCallback):
         self.current_repeat = 0  # Current repeat count (0 = no repeat)
         self.total_repeats_done = 0  # Total repeats across all cycles
         self.top_temp_at_cycle_start = 0.0  # Top temp when cycle started
+        self.repeat_0_line_printed = False  # Flag to prevent printing repeat 0 line twice
+        self.repeat_0_torch_rng_state = None  # Torch RNG state at start of repeat 0 rollout
+        self.repeat_0_np_rng_state = None  # Numpy RNG state at start of repeat 0 rollout
+        self.repeat_0_py_rng_state = None  # Python RNG state at start of repeat 0 rollout
+        
+        # Saved events for repeat workaround
+        self.saved_washer_load_hour = None  # Hour when washer loads in repeat 0
+        self.saved_washer_load_day = None  # Day when washer loads in repeat 0
+        self.saved_dishwasher_load_hour = None  # Hour when dishwasher loads in repeat 0
+        self.saved_dishwasher_load_day = None  # Day when dishwasher loads in repeat 0
+        self.saved_shower_events = []  # List of complete shower event dicts from repeat 0
+        self.saved_ppo_cycle_events = {}  # All events (appliance loads and showers) from repeat 0
+        
+        # Category-specific cold event counts (for determining max repeats)
+        self.washer_cold_event_count = 0
+        self.dishwasher_cold_event_count = 0
+        self.shower_cold_event_count = 0
+        
+        # Category-specific worst cold event tracking
+        self.worst_washer_cold_type = 'none'
+        self.worst_washer_cold_shortfall = 0.0
+        self.worst_washer_cold_temp = 0.0
+        self.worst_washer_cold_hour = 0
+        self.worst_washer_cold_delay = 0
+        
+        self.worst_dishwasher_cold_type = 'none'
+        self.worst_dishwasher_cold_shortfall = 0.0
+        self.worst_dishwasher_cold_temp = 0.0
+        self.worst_dishwasher_cold_hour = 0
+        self.worst_dishwasher_cold_delay = 0
+        
+        self.worst_shower_cold_type = 'none'
+        self.worst_shower_cold_shortfall = 0.0
+        self.worst_shower_cold_temp = 0.0
+        self.worst_shower_cold_hour = 0
+        self.worst_shower_cold_delay = 0
+        
+        # Current priority group for cold event handling
+        self.current_priority = 'none'  # 'none', 'shower', 'dishwasher', 'washer'
+        
+        # Metrics from repeat 0 (used for statistics)
+        self.repeat_0_metrics = None
     
     def _make_empty_metrics(self):
         """Create a fresh empty metrics dict for accumulation."""
@@ -488,8 +559,8 @@ class ProgressReportCallback(BaseCallback):
         rme = np.mean(m['reward_mixing_efficiency']) * 1.0 if m['reward_mixing_efficiency'] else 0
         rv = np.mean(m['reward_vacation']) * 2.0 if m['reward_vacation'] else 0
         
-        # Episodes = total_hours / 168 (each episode is 168 steps = 1 week)
-        num_episodes = max(1, total_hours / 168.0)
+        # Episodes = total_hours / 192 (each episode is 192 steps = 8 days)
+        num_episodes = max(1, total_hours / 192.0)
         
         heating_dist = [c / total_actions * 100 if total_actions > 0 else 0 for c in m['heating_counts']]
         ns_total_heating = sum(m['ns_heating_counts'])
@@ -683,8 +754,33 @@ class ProgressReportCallback(BaseCallback):
         self.csv_writer.writeheader()
         self.csv_file.flush()
 
+    def _on_rollout_start(self) -> None:
+        """Called at the start of each rollout.
+        
+        For repeat 0: save the RNG state.
+        For repeats: always restore RNG so the only variable is the policy weights.
+        - LR=0  → weights unchanged + same RNG = identical actions (determinism proof)
+        - Small LR → weights barely changed + same RNG = mostly same actions
+        - Large LR → weights changed + same RNG = different actions (learning)
+        """
+        if self.current_repeat == 0:
+            # Repeat 0: save RNG states so we can replay from the same random point
+            self.repeat_0_torch_rng_state = torch.random.get_rng_state().clone()
+            self.repeat_0_np_rng_state = np.random.get_state()
+            self.repeat_0_py_rng_state = random.getstate()
+        else:
+            # Repeats: always restore RNG so the only difference is the updated weights
+            if hasattr(self, 'repeat_0_torch_rng_state'):
+                torch.random.set_rng_state(self.repeat_0_torch_rng_state.clone())
+                np.random.set_state(self.repeat_0_np_rng_state)
+                random.setstate(self.repeat_0_py_rng_state)
+
     def _on_step(self) -> bool:
         """Called every training step. Collect metrics from info dict."""
+        # Stop training if we've reached the target number of iterations
+        if self.iteration >= self.num_iterations:
+            return False
+        
         # Get info from the most recent step
         info = self.locals.get('infos', [{}])[0]
         obs = self.locals.get('new_obs', None)
@@ -695,6 +791,13 @@ class ProgressReportCallback(BaseCallback):
         env = self.training_env.envs[0]
         while hasattr(env, 'env'):
             env = env.env
+        
+        self.steps_in_iteration += 1
+        
+        # SKIP all metrics collection and non-smart tank simulation during repeats.
+        # Only the first pass (repeat 0) of each PPO cycle should contribute to stats.
+        if self.current_repeat > 0:
+            return True
         
         hour_of_day = info.get('hour_of_day', 0)
         is_vacation = info.get('vacation_mode', False)
@@ -780,33 +883,34 @@ class ProgressReportCallback(BaseCallback):
             
             m['external_air_temps'].append(float(info.get('ambient_temp', 15.0)))
             
-            # Shower events
+            # Shower events (only count during repeat 0, not during repeats)
             shower_events = info.get('shower_events', [])
-            for event in shower_events:
-                m['total_showers'] += 1
-                actual_temp = event.get('actual_temp', 0)
-                desired_temp = event.get('desired_temp', 40)
-                person_id = event.get('person_id', 0)
-                
-                if person_id < 4:
-                    m[f'shower_person{person_id}_histogram'][hour_of_day] += 1.0
-                
-                if actual_temp < desired_temp:
-                    m['cold_showers'] += 1
-                    m['shower_cold_temp_differences'].append(desired_temp - actual_temp)
+            if getattr(env, 'replay_repeat_count', 0) == 0:
+                for event in shower_events:
+                    m['total_showers'] += 1
+                    actual_temp = event.get('actual_temp', 0)
+                    desired_temp = event.get('desired_temp', 40)
+                    person_id = event.get('person_id', 0)
+                    
+                    if person_id < 4:
+                        m[f'shower_person{person_id}_histogram'][hour_of_day] += 1.0
+                    
+                    if actual_temp < desired_temp:
+                        m['cold_showers'] += 1
+                        m['shower_cold_temp_differences'].append(desired_temp - actual_temp)
             
-            # Washer load transitions
-            if info.get('washer_load_transition', False):
+            # Washer load transitions (only count during repeat 0, not during repeats)
+            if info.get('washer_load_transition', False) and getattr(env, 'replay_repeat_count', 0) == 0:
                 m['washer_loads'] += 1
                 transition_hour = info.get('washer_load_transition_hour', hour_of_day)
                 m['washer_load_transition_histogram'][transition_hour] += 1.0
-            if info.get('dishwasher_load_transition', False):
+            if info.get('dishwasher_load_transition', False) and getattr(env, 'replay_repeat_count', 0) == 0:
                 m['dishwasher_loads'] += 1
                 transition_hour = info.get('dishwasher_load_transition_hour', hour_of_day)
                 m['dishwasher_load_transition_histogram'][transition_hour] += 1.0
             
-            # Washer starts
-            if info.get('washer_started', False):
+            # Washer starts (only count during repeat 0, not during repeats)
+            if info.get('washer_started', False) and getattr(env, 'replay_repeat_count', 0) == 0:
                 m['washer_starts'] += 1
                 m['washer_start_histogram'][hour_of_day] += 1.0
                 washer_water_temp = info.get('washer_water_temp', top_temp)
@@ -832,8 +936,8 @@ class ProgressReportCallback(BaseCallback):
                 else:
                     m['washer_offpeak_starts'] += 1
             
-            # Dishwasher starts
-            if info.get('dishwasher_started', False):
+            # Dishwasher starts (only count during repeat 0, not during repeats)
+            if info.get('dishwasher_started', False) and getattr(env, 'replay_repeat_count', 0) == 0:
                 m['dishwasher_starts'] += 1
                 m['dishwasher_start_histogram'][hour_of_day] += 1.0
                 dw_water_temp = info.get('dishwasher_water_temp', top_temp)
@@ -865,7 +969,7 @@ class ProgressReportCallback(BaseCallback):
         ambient_temp = info.get('ambient_temp', 15.0)
         inlet_temp = info.get('inlet_water_temp', 15.0)
         shower_events = info.get('shower_events', [])
-        ns_shower_usage = sum(event.get('water_used', 40) for event in shower_events)
+        ns_shower_usage = sum(event.get('hot_water_used', event.get('water_used', 40)) for event in shower_events)
         washer_load_transition = info.get('washer_load_transition', False)
         dishwasher_load_transition = info.get('dishwasher_load_transition', False)
         
@@ -947,37 +1051,272 @@ class ProgressReportCallback(BaseCallback):
         return True
 
     def _on_rollout_end(self) -> None:
-        """Called at the end of a PPO rollout (every 168 steps = 1 iteration).
+        """Called at the end of a PPO rollout (every 192 steps = 8 days = 1 iteration).
         Handles PPO cycle repeats when cold events occur."""
         env = self.training_env.envs[0]
         while hasattr(env, 'env'):
             env = env.env
         
-        print(f"[DEBUG] _on_rollout_end called: iteration={self.iteration}, num_timesteps={self.num_timesteps}, n_repeats={self.n_repeats}", flush=True)
+        # Save category-specific worst cold event info from this rollout
+        if hasattr(env, 'worst_washer_cold_type'):
+            self.worst_washer_cold_type = env.worst_washer_cold_type
+            self.worst_washer_cold_shortfall = env.worst_washer_cold_shortfall
+            self.worst_washer_cold_temp = env.worst_washer_cold_temp
+            self.worst_washer_cold_hour = env.worst_washer_cold_hour
+            self.worst_washer_cold_delay = env.worst_washer_cold_delay if hasattr(env, 'worst_washer_cold_delay') else 0
+        else:
+            self.worst_washer_cold_type = 'none'
+            self.worst_washer_cold_shortfall = 0.0
+            self.worst_washer_cold_temp = 0.0
+            self.worst_washer_cold_hour = 0
+            self.worst_washer_cold_delay = 0
+        
+        if hasattr(env, 'worst_dishwasher_cold_type'):
+            self.worst_dishwasher_cold_type = env.worst_dishwasher_cold_type
+            self.worst_dishwasher_cold_shortfall = env.worst_dishwasher_cold_shortfall
+            self.worst_dishwasher_cold_temp = env.worst_dishwasher_cold_temp
+            self.worst_dishwasher_cold_hour = env.worst_dishwasher_cold_hour
+            self.worst_dishwasher_cold_delay = env.worst_dishwasher_cold_delay if hasattr(env, 'worst_dishwasher_cold_delay') else 0
+        else:
+            self.worst_dishwasher_cold_type = 'none'
+            self.worst_dishwasher_cold_shortfall = 0.0
+            self.worst_dishwasher_cold_temp = 0.0
+            self.worst_dishwasher_cold_hour = 0
+            self.worst_dishwasher_cold_delay = 0
+        
+        if hasattr(env, 'worst_shower_cold_type'):
+            self.worst_shower_cold_type = env.worst_shower_cold_type
+            self.worst_shower_cold_shortfall = env.worst_shower_cold_shortfall
+            self.worst_shower_cold_temp = env.worst_shower_cold_temp
+            self.worst_shower_cold_hour = env.worst_shower_cold_hour
+            self.worst_shower_cold_delay = env.worst_shower_cold_delay if hasattr(env, 'worst_shower_cold_delay') else 0
+        else:
+            self.worst_shower_cold_type = 'none'
+            self.worst_shower_cold_shortfall = 0.0
+            self.worst_shower_cold_temp = 0.0
+            self.worst_shower_cold_hour = 0
+            self.worst_shower_cold_delay = 0
         
         # Check if a cold event occurred in this PPO rollout (persistent state)
         cold_event = env.cold_event_in_ppo_rollout if hasattr(env, 'cold_event_in_ppo_rollout') else False
-        print(f"[DEBUG] cold_event={cold_event}, current_repeat={self.current_repeat}", flush=True)
+        
+        # Count cold events by category (for determining max repeats)
+        # These flags are set during the rollout and persist until reset
+        washer_cold = env.washer_cold_event_in_ppo_rollout if hasattr(env, 'washer_cold_event_in_ppo_rollout') else False
+        dishwasher_cold = env.dishwasher_cold_event_in_ppo_rollout if hasattr(env, 'dishwasher_cold_event_in_ppo_rollout') else False
+        shower_cold = env.cold_shower_in_ppo_rollout if hasattr(env, 'cold_shower_in_ppo_rollout') else False
+        
+        # Update category-specific counts
+        if washer_cold:
+            self.washer_cold_event_count += 1
+        if dishwasher_cold:
+            self.dishwasher_cold_event_count += 1
+        if shower_cold:
+            self.shower_cold_event_count += 1
+        
+        # Determine the current priority's shortfall for threshold check
+        def _get_priority_shortfall():
+            if self.current_priority == 'shower':
+                return self.worst_shower_cold_shortfall
+            elif self.current_priority == 'dishwasher':
+                return self.worst_dishwasher_cold_shortfall
+            elif self.current_priority == 'washer':
+                return self.worst_washer_cold_shortfall
+            return 0.0
+        
+        # Helper to build print info for a given category
+        def _category_print_info(cat):
+            if cat == 'shower':
+                return ('shower', '-', '-',
+                        self.worst_shower_cold_temp,
+                        (self.worst_shower_cold_hour // 24) % 8,
+                        self.worst_shower_cold_hour % 24,
+                        self.worst_shower_cold_shortfall)
+            elif cat == 'dishwasher':
+                h = self.worst_dishwasher_cold_hour % 24
+                lh = (h - self.worst_dishwasher_cold_delay) % 24
+                return ('dishwasher', str(self.worst_dishwasher_cold_delay), str(lh),
+                        self.worst_dishwasher_cold_temp,
+                        (self.worst_dishwasher_cold_hour // 24) % 8,
+                        h, self.worst_dishwasher_cold_shortfall)
+            elif cat == 'washer':
+                h = self.worst_washer_cold_hour % 24
+                lh = (h - self.worst_washer_cold_delay) % 24
+                return ('washer', str(self.worst_washer_cold_delay), str(lh),
+                        self.worst_washer_cold_temp,
+                        (self.worst_washer_cold_hour // 24) % 8,
+                        h, self.worst_washer_cold_shortfall)
+            return ('none', '-', '-', np.mean(env.layer_temps[-2:]), 0, 0, 0.0)
+        
+        # Calculate max_repeats based on cold event category (priority: shower > dishwasher > washer)
+        # Multipliers: shower=100x, dishwasher=2x, washer=1x of n_repeats
+        # At repeat 0: set priority based on which cold events exist (shower > dishwasher > washer)
+        # On subsequent repeats: if the current priority's cold event is solved, cascade down.
+        # If current_repeat already exceeds the new category's max, stop immediately.
+        if self.current_repeat == 0:
+            if shower_cold:
+                self.max_repeats = 100 * self.n_repeats
+                self.current_priority = 'shower'
+            elif dishwasher_cold:
+                self.max_repeats = 2 * self.n_repeats
+                self.current_priority = 'dishwasher'
+            elif washer_cold:
+                self.max_repeats = self.n_repeats
+                self.current_priority = 'washer'
+            else:
+                self.max_repeats = self.n_repeats
+                self.current_priority = 'none'
+        else:
+            # Check if the current priority's cold event was solved in this repeat
+            priority_solved = False
+            if self.current_priority == 'shower' and not shower_cold:
+                priority_solved = True
+            elif self.current_priority == 'dishwasher' and not dishwasher_cold:
+                priority_solved = True
+            elif self.current_priority == 'washer' and not washer_cold:
+                priority_solved = True
+            
+            if priority_solved:
+                # Cascade to next lower priority that still has a cold event
+                if self.current_priority == 'shower' and dishwasher_cold:
+                    self.max_repeats = 2 * self.n_repeats
+                    self.current_priority = 'dishwasher'
+                elif self.current_priority in ('shower', 'dishwasher') and washer_cold:
+                    self.max_repeats = self.n_repeats
+                    self.current_priority = 'washer'
+                else:
+                    # All solved — set max_repeats to 0 so we stop immediately
+                    self.max_repeats = 0
+
         
         # If cold event and repeats enabled, replay this cycle
-        if cold_event and self.n_repeats > 0 and self.current_repeat < self.n_repeats:
-            # Save state before replay
-            if self.ppo_cycle_state is None:
-                self.ppo_cycle_state = env.save_ppo_snapshot()
+        # Only trigger repeat if the current priority's shortfall is >= 1.0°C
+        priority_shortfall = _get_priority_shortfall()
+        if cold_event and self.n_repeats > 0 and self.current_repeat < self.max_repeats and priority_shortfall >= 1.0:
+            # Print the ACTUAL result of the just-completed repeat using current priority's data
+            issue, delay_str, load_hour_str, temp_to_show, day_of_iteration, hour_of_day, shortfall = _category_print_info(self.current_priority)
             
-            # Restore state and replay
-            env.restore_ppo_snapshot(self.ppo_cycle_state)
-            env.in_replay = True
-            env.replay_repeat_count = self.current_repeat + 1
+            if issue != 'none':
+                issue_delay_str = f"[{issue}, {delay_str}]"
+                hour_shortfall_str = f"day {day_of_iteration}, hour {hour_of_day:2d}, shortfall {shortfall:4.1f}°C, load_hour {load_hour_str},"
+            else:
+                issue_delay_str = "[Cold event]"
+                hour_shortfall_str = "day  ?, hour  ?, shortfall   ? °C, load_hour  ?,"
+            
+            # Print the line for the repeat that just completed (current_repeat)
+            print(f"Iteration {self.iteration:4d}/{self.num_iterations} {issue_delay_str}, {hour_shortfall_str} top temp {temp_to_show:.1f}°C, repeat {self.current_repeat}", flush=True)
+            self.repeat_0_line_printed = True  # Flag to prevent printing repeat 0 again at the end
+            
+            # If this is the first repeat (repeat 1), save the load hours and shower events from repeat 0 BEFORE restoring
+            # At this point, repeat 0 has just completed and we have the load hours
+            if self.current_repeat == 0:
+                # Save all event timings from repeat 0 for deterministic replay
+                if hasattr(env, 'ppo_cycle_event_timings'):
+                    self.saved_ppo_cycle_events = dict(env.ppo_cycle_event_timings)
             
             # Run the same PPO cycle again with updated model weights
             # The model will be updated after this rollout ends
+            
             self.current_repeat += 1
             self.total_repeats_done += 1
+            self.steps_in_iteration = 0  # Reset step counter for new repeat
             
-            # Print iteration with repeat info
-            top_temp = np.mean(env.layer_temps[-2:]) if hasattr(env, 'layer_temps') else 0
-            print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat {self.current_repeat}, top temp {top_temp:.1f}°C", flush=True)
+            # CRITICAL: Reset iteration metrics for the new repeat
+            # We only want to count events from REPEAT 0 (the original outcome before learning)
+            # not accumulate across all repeats
+            if self.current_repeat == 1:
+                # Save repeat 0 metrics before resetting
+                self.repeat_0_metrics = dict(self.iter_metrics)
+                # Save the end-of-repeat-0 env state so we can restore it after all
+                # repeats, making the next iteration start as if repeats never happened.
+                self._end_of_repeat0_layer_temps = env.layer_temps.copy()
+                self._end_of_repeat0_state = {
+                    'current_step': env.current_step,
+                    'hour_of_day': env.hour_of_day,
+                    'day_of_week': env.day_of_week,
+                    'day_of_year': env.day_of_year,
+                    'year': env.year,
+                    'ppo_cycle_day': env.ppo_cycle_day,
+                    'ambient_temp': env.ambient_temp,
+                    'inlet_water_temp': env.inlet_water_temp,
+                    'daily_avg_temp': env.daily_avg_temp,
+                    'vacation_mode': env.vacation_mode,
+                    'vacation_type': env.vacation_type,
+                    'hours_until_return': env.hours_until_return,
+                    'vacation_just_started': env.vacation_just_started,
+                    'vacation_just_ended': env.vacation_just_ended,
+                    '_prev_vacation_mode': env._prev_vacation_mode,
+                    'people_state': {pid: dict(env.people_state[pid]) for pid in range(env.num_people)},
+                    'washer_loaded': env.washer_loaded,
+                    'washer_running': env.washer_running,
+                    'washer_hours_loaded': env.washer_hours_loaded,
+                    'washer_time_remaining': env.washer_time_remaining,
+                    'washer_scheduled_delay': env.washer_scheduled_delay,
+                    'washer_delay_set_this_step': env.washer_delay_set_this_step,
+                    'washer_frozen_delay': env.washer_frozen_delay,
+                    'washer_cooldown_hours': env.washer_cooldown_hours,
+                    'washer_cycle_completed_yesterday': env.washer_cycle_completed_yesterday,
+                    'washer_load_price': env.washer_load_price,
+                    'washer_load_hour': env.washer_load_hour,
+                    'washer_started_before_peak': env.washer_started_before_peak,
+                    'washer_loaded_today': env.washer_loaded_today,
+                    'dishwasher_loaded': env.dishwasher_loaded,
+                    'dishwasher_running': env.dishwasher_running,
+                    'dishwasher_hours_loaded': env.dishwasher_hours_loaded,
+                    'dishwasher_time_remaining': env.dishwasher_time_remaining,
+                    'dishwasher_scheduled_delay': env.dishwasher_scheduled_delay,
+                    'dishwasher_delay_set_this_step': env.dishwasher_delay_set_this_step,
+                    'dishwasher_frozen_delay': env.dishwasher_frozen_delay,
+                    'dishwasher_cooldown_hours': env.dishwasher_cooldown_hours,
+                    'dishwasher_cycle_completed_yesterday': env.dishwasher_cycle_completed_yesterday,
+                    'dishwasher_load_price': env.dishwasher_load_price,
+                    'dishwasher_load_hour': env.dishwasher_load_hour,
+                    'dishwasher_started_before_peak': env.dishwasher_started_before_peak,
+                    'dishwasher_loaded_today': env.dishwasher_loaded_today,
+                    'simultaneous_start_today': env.simultaneous_start_today,
+                    'washer_started_today': env.washer_started_today,
+                    'dishwasher_started_today': env.dishwasher_started_today,
+                    'washer_start_hour_today': env.washer_start_hour_today,
+                    'dishwasher_start_hour_today': env.dishwasher_start_hour_today,
+                    'prev_washer_loaded': env.prev_washer_loaded,
+                    'prev_dishwasher_loaded': env.prev_dishwasher_loaded,
+                    'washer_loaded_yesterday': getattr(env, 'washer_loaded_yesterday', False),
+                    'dishwasher_loaded_yesterday': getattr(env, 'dishwasher_loaded_yesterday', False),
+                    'shower_taken_yesterday': {pid: env.people_state[pid].get('shower_taken_yesterday', False) for pid in range(env.num_people)},
+                    'deferred_showers': dict(env.deferred_showers) if hasattr(env, 'deferred_showers') else {},
+                    'temp_model_current_day': env.temp_model.current_day,
+                    'temp_model_daily_avg_temp': env.temp_model.daily_avg_temp,
+                    'daily_cost_accumulator': env.daily_cost_accumulator,
+                }
+            self._reset_iteration_accumulators()
+            
+            # Restore state and replay
+            env.restore_ppo_snapshot()
+            env.replay_repeat_count = self.current_repeat
+            # Reset temperature tracking for new repeat
+            env.current_repeat_temperatures = []
+            
+            # Set flag if we're repeating due to shower cold event
+            env.in_repeat_due_to_shower = (self.current_priority == 'shower')
+            
+            # CRITICAL: Set in_replay IMMEDIATELY after restore so the very first step
+            # of the repeat uses per-step RNG restore instead of saving new RNG states.
+            # restore_ppo_snapshot() resets in_replay to False, but for repeats we need it True.
+            env.in_replay = True
+            env._set_in_replay_next_step = False  # Not needed, we set in_replay directly
+            
+            # CRITICAL: Update SB3's cached observation to match the restored state.
+            # SB3 uses self._last_obs as the first observation for the new rollout.
+            # Without this, the policy sees the observation from the END of the previous
+            # repeat instead of the START of the cycle, producing different actions.
+            obs = env._get_observation()
+            self.model._last_obs = np.array([obs])
+            # Also sync _last_episode_starts for correct GAE computation
+            self.model._last_episode_starts = np.array([True])
+            
+            # Set forced load hours and shower events for this repeat (so events happen at same time as repeat 0)
+            if self.saved_ppo_cycle_events:
+                env.set_forced_events_from_cycle(self.saved_ppo_cycle_events)
             
             # Don't increment iteration yet, don't merge metrics yet
             # The iteration will be incremented after all repeats complete
@@ -985,28 +1324,180 @@ class ProgressReportCallback(BaseCallback):
         
         # No repeat needed or max repeats reached
         if self.current_repeat > 0:
-            # Final repeat completed - restore original state and merge metrics
-            if self.ppo_cycle_state is not None:
-                env.restore_ppo_snapshot(self.ppo_cycle_state)
-                env.in_replay = False
+            # Reset temperature tracking
+            if hasattr(env, 'current_repeat_temperatures'):
+                env.current_repeat_temperatures = []
+            
+            # Print the final repeat's results
+            if not cold_event:
+                print(f"Iteration {self.iteration:4d}/{self.num_iterations} [SOLVED], repeat {self.current_repeat}", flush=True)
+            else:
+                # Cold event still present — print using current priority's data
+                issue, delay_str, load_hour_str, temp_to_show, day_of_iteration, hour_of_day, shortfall = _category_print_info(self.current_priority)
+                
+                if issue != 'none':
+                    issue_delay_str = f"[{issue}, {delay_str}]"
+                    hour_shortfall_str = f"day {day_of_iteration}, hour {hour_of_day:2d}, shortfall {shortfall:4.1f}°C, load_hour {load_hour_str},"
+                else:
+                    issue_delay_str = "[No cold event]"
+                    hour_shortfall_str = "day  -, hour  -, shortfall   - °C, load_hour  -,"
+                
+                print(f"Iteration {self.iteration:4d}/{self.num_iterations} {issue_delay_str}, {hour_shortfall_str} top temp {temp_to_show:.1f}°C, repeat {self.current_repeat}", flush=True)
+            
+            # Final repeat completed - restore end-of-repeat-0 state so the next
+            # iteration starts exactly as if replays never happened.
+            if hasattr(self, '_end_of_repeat0_state') and self._end_of_repeat0_state is not None:
+                s = self._end_of_repeat0_state
+                env.layer_temps = self._end_of_repeat0_layer_temps.copy()
+                env.current_step = s['current_step']
+                env.hour_of_day = s['hour_of_day']
+                env.day_of_week = s['day_of_week']
+                env.day_of_year = s['day_of_year']
+                env.year = s['year']
+                env.ppo_cycle_day = s['ppo_cycle_day']
+                env.ambient_temp = s['ambient_temp']
+                env.inlet_water_temp = s['inlet_water_temp']
+                env.daily_avg_temp = s['daily_avg_temp']
+                env.vacation_mode = s['vacation_mode']
+                env.vacation_type = s['vacation_type']
+                env.hours_until_return = s['hours_until_return']
+                env.vacation_just_started = s['vacation_just_started']
+                env.vacation_just_ended = s['vacation_just_ended']
+                env._prev_vacation_mode = s['_prev_vacation_mode']
+                for pid in range(env.num_people):
+                    env.people_state[pid] = dict(s['people_state'][pid])
+                    env.people_state[pid]['shower_taken_yesterday'] = s['shower_taken_yesterday'].get(pid, False)
+                env.washer_loaded = s['washer_loaded']
+                env.washer_running = s['washer_running']
+                env.washer_hours_loaded = s['washer_hours_loaded']
+                env.washer_time_remaining = s['washer_time_remaining']
+                env.washer_scheduled_delay = s['washer_scheduled_delay']
+                env.washer_delay_set_this_step = s['washer_delay_set_this_step']
+                env.washer_frozen_delay = s['washer_frozen_delay']
+                env.washer_cooldown_hours = s['washer_cooldown_hours']
+                env.washer_cycle_completed_yesterday = s['washer_cycle_completed_yesterday']
+                env.washer_load_price = s['washer_load_price']
+                env.washer_load_hour = s['washer_load_hour']
+                env.washer_started_before_peak = s['washer_started_before_peak']
+                env.washer_loaded_today = s['washer_loaded_today']
+                env.dishwasher_loaded = s['dishwasher_loaded']
+                env.dishwasher_running = s['dishwasher_running']
+                env.dishwasher_hours_loaded = s['dishwasher_hours_loaded']
+                env.dishwasher_time_remaining = s['dishwasher_time_remaining']
+                env.dishwasher_scheduled_delay = s['dishwasher_scheduled_delay']
+                env.dishwasher_delay_set_this_step = s['dishwasher_delay_set_this_step']
+                env.dishwasher_frozen_delay = s['dishwasher_frozen_delay']
+                env.dishwasher_cooldown_hours = s['dishwasher_cooldown_hours']
+                env.dishwasher_cycle_completed_yesterday = s['dishwasher_cycle_completed_yesterday']
+                env.dishwasher_load_price = s['dishwasher_load_price']
+                env.dishwasher_load_hour = s['dishwasher_load_hour']
+                env.dishwasher_started_before_peak = s['dishwasher_started_before_peak']
+                env.dishwasher_loaded_today = s['dishwasher_loaded_today']
+                env.simultaneous_start_today = s['simultaneous_start_today']
+                env.washer_started_today = s['washer_started_today']
+                env.dishwasher_started_today = s['dishwasher_started_today']
+                env.washer_start_hour_today = s['washer_start_hour_today']
+                env.dishwasher_start_hour_today = s['dishwasher_start_hour_today']
+                env.prev_washer_loaded = s['prev_washer_loaded']
+                env.prev_dishwasher_loaded = s['prev_dishwasher_loaded']
+                env.washer_loaded_yesterday = s['washer_loaded_yesterday']
+                env.dishwasher_loaded_yesterday = s['dishwasher_loaded_yesterday']
+                if 'deferred_showers' in s:
+                    from collections import defaultdict
+                    env.deferred_showers = defaultdict(list, s['deferred_showers'])
+                env.temp_model.current_day = s['temp_model_current_day']
+                env.temp_model.daily_avg_temp = s['temp_model_daily_avg_temp']
+                env.daily_cost_accumulator = s['daily_cost_accumulator']
+                self._end_of_repeat0_state = None
+            elif self.ppo_cycle_state is not None:
+                env.restore_ppo_snapshot()
+            env.in_replay = False
+            env.in_repeat_due_to_shower = False  # Reset the shower repeat flag
             self.current_repeat = 0
             self.ppo_cycle_state = None
-            # Reset persistent rollout state after all repeats complete
-            env.cold_event_in_ppo_rollout = False
-            env.cold_shower_in_ppo_rollout = False
-            env.washer_cold_event_in_ppo_rollout = False
-            env.dishwasher_cold_event_in_ppo_rollout = False
-            env.cold_shower_temp_shortfall_rollout = 0.0
+            
+            # Clear forced events for next iteration
+            env.clear_forced_events()
+            self.saved_ppo_cycle_events = {}
         
-        # Increment iteration and merge metrics
-        self.iteration += 1
-        self.steps_in_iteration = 0
+        # Reset persistent rollout state after each rollout (regardless of repeats)
+        env.cold_event_in_ppo_rollout = False
+        env.cold_shower_in_ppo_rollout = False
+        env.washer_cold_event_in_ppo_rollout = False
+        env.dishwasher_cold_event_in_ppo_rollout = False
+        env.cold_shower_temp_shortfall_rollout = 0.0
         
-        print(f"[DEBUG] After increment: iteration={self.iteration}, num_iterations={self.num_iterations}", flush=True)
+        # Clear event timings for next PPO cycle (only if NOT in a repeat)
+        # During repeats, we need to preserve ppo_cycle_event_timings so forced events can be applied
+        if self.current_repeat == 0:
+            env.ppo_cycle_event_timings = {
+                'washer_loads': [],
+                'dishwasher_loads': [],
+                'shower_events': []
+            }
+            # Save snapshot and clear temperature tracking NOW, before the next step runs.
+            # SB3 runs the first step of the next rollout BEFORE calling reset(),
+            # so deferring to reset() would cause that step's temperature to be
+            # appended to the old repeat_0_temperatures list and then lost when
+            # reset() clears it — resulting in a 191 vs 192 length mismatch.
+            env.save_ppo_snapshot()
+            env.repeat_0_temperatures = []
+            env.current_repeat_temperatures = []
+            env.repeat_0_random_states = []
+            env._need_snapshot_save = False
         
         # Print iteration line for every PPO cycle (not just reports)
-        top_temp = np.mean(env.layer_temps[-2:]) if hasattr(env, 'layer_temps') else 0
-        print(f"Iteration {self.iteration:4d}/{self.num_iterations} [OK], repeat 0, top temp {top_temp:.1f}°C", flush=True)
+        # Use the current priority's worst cold event data
+        issue, delay_str, load_hour_str, temp_to_show, day_of_iteration, hour_of_day, shortfall = _category_print_info(self.current_priority)
+        
+        if issue != 'none':
+            issue_delay_str = f"[{issue}, {delay_str}]"
+            hour_shortfall_str = f"day {day_of_iteration}, hour {hour_of_day:2d}, shortfall {shortfall:4.1f}°C, load_hour {load_hour_str},"
+        else:
+            issue_delay_str = "[No cold event]"
+            hour_shortfall_str = "day  -, hour  -, shortfall   - °C, load_hour  -,"
+        
+        # Only print repeat 0 line if we haven't already printed it at the beginning of repeats
+        if not self.repeat_0_line_printed:
+            print(f"Iteration {self.iteration:4d}/{self.num_iterations} {issue_delay_str}, {hour_shortfall_str} top temp {temp_to_show:.1f}°C, repeat 0", flush=True)
+        
+        # Reset flag for next iteration
+        self.repeat_0_line_printed = False
+        
+        # Increment iteration ONLY after all repeats are done (when current_repeat is 0)
+        # During repeats, current_repeat > 0, so we don't increment
+        if self.current_repeat == 0:
+            self.iteration += 1
+        self.steps_in_iteration = 0
+        
+        # Reset category-specific cold event counts for next iteration
+        self.washer_cold_event_count = 0
+        self.dishwasher_cold_event_count = 0
+        self.shower_cold_event_count = 0
+        self.max_repeats = self.n_repeats
+        self.current_priority = 'none'
+        
+        # Reset category-specific worst cold event tracking for next rollout
+        if hasattr(env, 'worst_washer_cold_type'):
+            env.worst_washer_cold_type = 'none'
+            env.worst_washer_cold_shortfall = 0.0
+            env.worst_washer_cold_temp = 0.0
+            env.worst_washer_cold_hour = 0
+            env.worst_washer_cold_delay = 0
+        
+        if hasattr(env, 'worst_dishwasher_cold_type'):
+            env.worst_dishwasher_cold_type = 'none'
+            env.worst_dishwasher_cold_shortfall = 0.0
+            env.worst_dishwasher_cold_temp = 0.0
+            env.worst_dishwasher_cold_hour = 0
+            env.worst_dishwasher_cold_delay = 0
+        
+        if hasattr(env, 'worst_shower_cold_type'):
+            env.worst_shower_cold_type = 'none'
+            env.worst_shower_cold_shortfall = 0.0
+            env.worst_shower_cold_temp = 0.0
+            env.worst_shower_cold_hour = 0
+            env.worst_shower_cold_delay = 0
         
         # Update learning rate
         new_lr = calculate_learning_rate(self.base_lr, self.iteration)
@@ -1016,17 +1507,21 @@ class ProgressReportCallback(BaseCallback):
         sim_delta = env.total_simultaneous_start_days - self._prev_sim_start_days
         both_delta = env.total_both_loaded_days - self._prev_both_loaded_days
         dw_before_w_delta = env.total_dishwasher_before_washer_days - self._prev_dw_before_w_days
-        self.iter_metrics['simultaneous_start_days'] = sim_delta
-        self.iter_metrics['both_loaded_days'] = both_delta
-        self.iter_metrics['dishwasher_before_washer_days'] = dw_before_w_delta
+        
+        # Use repeat 0 metrics if available (from repeats), otherwise use current iter_metrics
+        metrics_to_report = self.repeat_0_metrics if self.repeat_0_metrics is not None else self.iter_metrics
+        
+        metrics_to_report['simultaneous_start_days'] = sim_delta
+        metrics_to_report['both_loaded_days'] = both_delta
+        metrics_to_report['dishwasher_before_washer_days'] = dw_before_w_delta
         self._prev_sim_start_days = env.total_simultaneous_start_days
         self._prev_both_loaded_days = env.total_both_loaded_days
         self._prev_dw_before_w_days = env.total_dishwasher_before_washer_days
         
         # Merge iteration metrics into short and long accumulators
-        self._merge_metrics_into(self.short_metrics, self.iter_metrics)
+        self._merge_metrics_into(self.short_metrics, metrics_to_report)
         self.short_metrics_count += 1
-        self._merge_metrics_into(self.long_metrics, self.iter_metrics)
+        self._merge_metrics_into(self.long_metrics, metrics_to_report)
         self.long_metrics_count += 1
         
         # Determine report type
@@ -1036,16 +1531,26 @@ class ProgressReportCallback(BaseCallback):
         # Note: Iteration line is already printed in _on_rollout_end, no need to print again here
         
         if is_short_report:
-            derived = self._derive_report_metrics(self.short_metrics)
-            self._print_full_report(derived, env.day_of_year, env.ambient_temp,
-                f"SHORT REPORT (avg over {self.short_report_interval} iter)")
-            self._write_csv(derived)
+            try:
+                derived = self._derive_report_metrics(self.short_metrics)
+                self._print_full_report(derived, env.day_of_year, env.ambient_temp,
+                    f"SHORT REPORT (avg over {self.short_report_interval} iter)")
+                self._write_csv(derived)
+            except Exception as e:
+                import traceback
+                print(f"\n[ERROR] Short report failed at iteration {self.iteration}: {e}")
+                traceback.print_exc()
             self._reset_short_accumulators()
         
         if is_long_report:
-            derived = self._derive_report_metrics(self.long_metrics)
-            self._print_full_report(derived, env.day_of_year, env.ambient_temp,
-                f"LONG REPORT (avg over {self.long_report_interval} iter)")
+            try:
+                derived = self._derive_report_metrics(self.long_metrics)
+                self._print_full_report(derived, env.day_of_year, env.ambient_temp,
+                    f"LONG REPORT (avg over {self.long_report_interval} iter)")
+            except Exception as e:
+                import traceback
+                print(f"\n[ERROR] Long report failed at iteration {self.iteration}: {e}")
+                traceback.print_exc()
             self._reset_long_accumulators()
         
         # Checkpoint
@@ -1214,124 +1719,132 @@ class ProgressReportCallback(BaseCallback):
 
     def _write_csv(self, metrics):
         """Write metrics to CSV file."""
-        csv_row = {
-            'iteration': self.iteration,
-            'avg_reward_per_episode': metrics['avg_reward_per_episode'],
-            'avg_reward_per_step': metrics['avg_reward_per_step'],
-            'reward_energy_weighted': metrics['reward_energy_weighted'],
-            'reward_comfort_weighted': metrics['reward_comfort_weighted'],
-            'reward_efficiency_weighted': metrics['reward_efficiency_weighted'],
-            'reward_appliances_weighted': metrics['reward_appliances_weighted'],
-            'reward_scheduling_weighted': metrics['reward_scheduling_weighted'],
-            'reward_stability_weighted': metrics['reward_stability_weighted'],
-            'avg_top_temperature': metrics['avg_top_temperature'],
-            'avg_bottom_temperature': metrics['avg_bottom_temperature'],
-            'avg_tank_temperature_non_vacation': metrics['avg_tank_temperature_non_vacation'],
-            'min_tank_temperature_vacation': metrics['min_tank_temperature_vacation'],
-            'avg_electrical_cost_per_day': metrics['avg_electrical_cost_per_day'],
-            'avg_total_daily_cost_all_days': metrics['avg_total_daily_cost_all_days'],
-            'offpeak_cost_percentage': metrics['offpeak_cost_percentage'],
-            'peak_cost_percentage': metrics['peak_cost_percentage'],
-            'avg_external_air_temperature': metrics['avg_external_air_temperature'],
-            'min_external_air_temperature': metrics['min_external_air_temperature'],
-            'max_external_air_temperature': metrics['max_external_air_temperature'],
-            'avg_daily_showers': metrics['avg_daily_showers'],
-            'avg_daily_washer_loads': metrics['avg_daily_washer_loads'],
-            'avg_daily_washer_starts': metrics['avg_daily_washer_starts'],
-            'avg_daily_dishwasher_loads': metrics['avg_daily_dishwasher_loads'],
-            'avg_daily_dishwasher_starts': metrics['avg_daily_dishwasher_starts'],
-            'cold_shower_percentage': metrics['cold_shower_percentage'],
-            'avg_shower_cold_temp_difference': metrics['avg_shower_cold_temp_difference'],
-            'washer_cold_start_percentage': metrics['washer_cold_start_percentage'],
-            'dishwasher_cold_start_percentage': metrics['dishwasher_cold_start_percentage'],
-            'washer_late_percentage': metrics['washer_late_percentage'],
-            'dishwasher_late_percentage': metrics['dishwasher_late_percentage'],
-            'total_showers': metrics['total_showers'],
-            'total_cold_showers': metrics['total_cold_showers'],
-            'total_washer_starts': metrics['total_washer_starts'],
-            'total_dishwasher_starts': metrics['total_dishwasher_starts'],
-            'heating_0_pct': metrics['heating_distribution'][0],
-            'heating_1_pct': metrics['heating_distribution'][1],
-            'heating_2_pct': metrics['heating_distribution'][2],
-            'heating_3_pct': metrics['heating_distribution'][3],
-            'heating_4_pct': metrics['heating_distribution'][4],
-            'washer_delay_action_percentage': metrics['washer_delay_action_percentage'],
-            'dishwasher_delay_action_percentage': metrics['dishwasher_delay_action_percentage'],
-            'avg_washer_delay_hours': metrics['avg_washer_delay_hours'],
-            'avg_dishwasher_delay_hours': metrics['avg_dishwasher_delay_hours'],
-            'simultaneous_start_percentage': metrics['simultaneous_start_percentage'],
-            'dishwasher_before_washer_percentage': metrics['dishwasher_before_washer_percentage'],
-            'washer_optimal_timing_percentage': metrics['washer_optimal_timing_percentage'],
-            'dishwasher_optimal_timing_percentage': metrics['dishwasher_optimal_timing_percentage'],
-            'washer_peak_percentage': metrics['washer_peak_percentage'],
-            'dishwasher_peak_percentage': metrics['dishwasher_peak_percentage'],
-            'avg_washer_water_temp': metrics['avg_washer_water_temp'],
-            'avg_washer_cold_temp_difference': metrics['avg_washer_cold_temp_difference'],
-            'avg_dishwasher_water_temp': metrics['avg_dishwasher_water_temp'],
-            'avg_dishwasher_cold_temp_difference': metrics['avg_dishwasher_cold_temp_difference'],
-            'avg_day_of_year': metrics['avg_day_of_year'],
-            'min_day_of_year': metrics['min_day_of_year'],
-            'max_day_of_year': metrics['max_day_of_year'],
-            'vacation_days': metrics['vacation_days'],
-            'non_vacation_days': metrics['non_vacation_days'],
-            'total_days': metrics['total_days'],
-            'washer_missed_cycles': metrics['washer_missed_cycles'],
-            'dishwasher_missed_cycles': metrics['dishwasher_missed_cycles'],
-            'vacation_occurrences': metrics['vacation_occurrences'],
-            'avg_tank_temp_7h_before_return': np.mean(metrics['tank_temps_7h_before_return']) if metrics['tank_temps_7h_before_return'] else 0,
-            'avg_tank_temp_at_return': np.mean(metrics['tank_temps_at_return']) if metrics['tank_temps_at_return'] else 0,
-            'avg_tank_temp_at_vacation_start': np.mean(metrics['tank_temps_at_vacation_start_hour']) if metrics['tank_temps_at_vacation_start_hour'] else 0,
-            'avg_heating_preheating': np.mean(metrics['heating_levels_preheating']) if metrics['heating_levels_preheating'] else 0,
-            'avg_heating_rest_of_vacation': np.mean(metrics['heating_levels_rest_of_vacation']) if metrics['heating_levels_rest_of_vacation'] else 0,
-            'ns_avg_electrical_cost_per_day': metrics['ns_avg_electrical_cost_per_day'],
-            'ns_avg_total_daily_cost_all_days': metrics['ns_avg_total_daily_cost_all_days'],
-            'ns_offpeak_cost_percentage': metrics['ns_offpeak_cost_percentage'],
-            'ns_peak_cost_percentage': metrics['ns_peak_cost_percentage'],
-            'ns_heating_0_pct': metrics['ns_heating_distribution'][0],
-            'ns_heating_1_pct': metrics['ns_heating_distribution'][1],
-            'ns_heating_2_pct': metrics['ns_heating_distribution'][2],
-            'ns_heating_3_pct': metrics['ns_heating_distribution'][3],
-            'ns_heating_4_pct': metrics['ns_heating_distribution'][4],
-            'ns_avg_top_temperature': metrics['ns_avg_top_temperature'],
-            'ns_avg_bottom_temperature': metrics['ns_avg_bottom_temperature'],
-            'ns_avg_tank_temperature_non_vacation': metrics['ns_avg_tank_temperature_non_vacation'],
-            'ns_min_tank_temperature_vacation': metrics['ns_min_tank_temperature_vacation'],
-            'ns_cold_shower_percentage': metrics['ns_cold_shower_percentage'],
-            'ns_avg_shower_cold_temp_difference': metrics['ns_avg_shower_cold_temp_difference'],
-            'ns_total_showers': metrics['ns_total_showers'],
-            'ns_total_cold_showers': metrics['ns_total_cold_showers'],
-            'ns_washer_cold_start_percentage': metrics['ns_washer_cold_start_percentage'],
-            'ns_avg_washer_water_temp': metrics['ns_avg_washer_water_temp'],
-            'ns_avg_washer_cold_temp_difference': metrics['ns_avg_washer_cold_temp_difference'],
-            'ns_washer_optimal_timing_percentage': metrics['ns_washer_optimal_timing_percentage'],
-            'ns_washer_peak_percentage': metrics['ns_washer_peak_percentage'],
-            'ns_total_washer_starts': metrics['ns_total_washer_starts'],
-            'ns_dishwasher_cold_start_percentage': metrics['ns_dishwasher_cold_start_percentage'],
-            'ns_avg_dishwasher_water_temp': metrics['ns_avg_dishwasher_water_temp'],
-            'ns_avg_dishwasher_cold_temp_difference': metrics['ns_avg_dishwasher_cold_temp_difference'],
-            'ns_dishwasher_optimal_timing_percentage': metrics['ns_dishwasher_optimal_timing_percentage'],
-            'ns_dishwasher_peak_percentage': metrics['ns_dishwasher_peak_percentage'],
-            'ns_total_dishwasher_starts': metrics['ns_total_dishwasher_starts'],
-            'daily_cost_savings': metrics['ns_avg_total_daily_cost_all_days'] - metrics['avg_total_daily_cost_all_days'],
-            'daily_cost_savings_pct': ((metrics['ns_avg_total_daily_cost_all_days'] - metrics['avg_total_daily_cost_all_days']) / metrics['ns_avg_total_daily_cost_all_days'] * 100) if metrics['ns_avg_total_daily_cost_all_days'] > 0 else 0,
-            'projected_annual_savings': (metrics['ns_avg_total_daily_cost_all_days'] - metrics['avg_total_daily_cost_all_days']) * 365,
-        }
-        
-        # Add histogram data
-        for hour in range(24):
-            csv_row[f'shower_person0_hour{hour:02d}'] = metrics['shower_person0_histogram'][hour]
-            csv_row[f'shower_person1_hour{hour:02d}'] = metrics['shower_person1_histogram'][hour]
-            csv_row[f'shower_person2_hour{hour:02d}'] = metrics['shower_person2_histogram'][hour]
-            csv_row[f'shower_person3_hour{hour:02d}'] = metrics['shower_person3_histogram'][hour]
-            csv_row[f'washer_load_transition_hour{hour:02d}'] = metrics['washer_load_transition_histogram'][hour]
-            csv_row[f'washer_start_hour{hour:02d}'] = metrics['washer_start_histogram'][hour]
-            csv_row[f'dishwasher_load_transition_hour{hour:02d}'] = metrics['dishwasher_load_transition_histogram'][hour]
-            csv_row[f'dishwasher_start_hour{hour:02d}'] = metrics['dishwasher_start_histogram'][hour]
-            csv_row[f'top_temp_hour{hour:02d}'] = metrics['top_temp_histogram'][hour]
-            csv_row[f'heating_action_hour{hour:02d}'] = metrics['heating_action_histogram'][hour]
-        
-        self.csv_writer.writerow(csv_row)
-        self.csv_file.flush()
+        try:
+            csv_row = {
+                'iteration': self.iteration,
+                'avg_reward_per_episode': metrics['avg_reward_per_episode'],
+                'avg_reward_per_step': metrics['avg_reward_per_step'],
+                'reward_energy_weighted': metrics['reward_energy_weighted'],
+                'reward_comfort_weighted': metrics['reward_comfort_weighted'],
+                'reward_efficiency_weighted': metrics['reward_efficiency_weighted'],
+                'reward_appliances_weighted': metrics['reward_appliances_weighted'],
+                'reward_scheduling_weighted': metrics['reward_scheduling_weighted'],
+                'reward_stability_weighted': metrics['reward_stability_weighted'],
+                'avg_top_temperature': metrics['avg_top_temperature'],
+                'avg_bottom_temperature': metrics['avg_bottom_temperature'],
+                'avg_tank_temperature_non_vacation': metrics['avg_tank_temperature_non_vacation'],
+                'min_tank_temperature_vacation': metrics['min_tank_temperature_vacation'],
+                'avg_electrical_cost_per_day': metrics['avg_electrical_cost_per_day'],
+                'avg_total_daily_cost_all_days': metrics['avg_total_daily_cost_all_days'],
+                'offpeak_cost_percentage': metrics['offpeak_cost_percentage'],
+                'peak_cost_percentage': metrics['peak_cost_percentage'],
+                'avg_external_air_temperature': metrics['avg_external_air_temperature'],
+                'min_external_air_temperature': metrics['min_external_air_temperature'],
+                'max_external_air_temperature': metrics['max_external_air_temperature'],
+                'avg_daily_showers': metrics['avg_daily_showers'],
+                'avg_daily_washer_loads': metrics['avg_daily_washer_loads'],
+                'avg_daily_washer_starts': metrics['avg_daily_washer_starts'],
+                'avg_daily_dishwasher_loads': metrics['avg_daily_dishwasher_loads'],
+                'avg_daily_dishwasher_starts': metrics['avg_daily_dishwasher_starts'],
+                'cold_shower_percentage': metrics['cold_shower_percentage'],
+                'avg_shower_cold_temp_difference': metrics['avg_shower_cold_temp_difference'],
+                'washer_cold_start_percentage': metrics['washer_cold_start_percentage'],
+                'dishwasher_cold_start_percentage': metrics['dishwasher_cold_start_percentage'],
+                'washer_late_percentage': metrics['washer_late_percentage'],
+                'dishwasher_late_percentage': metrics['dishwasher_late_percentage'],
+                'total_showers': metrics['total_showers'],
+                'total_cold_showers': metrics['total_cold_showers'],
+                'total_washer_starts': metrics['total_washer_starts'],
+                'total_dishwasher_starts': metrics['total_dishwasher_starts'],
+                'heating_0_pct': metrics['heating_distribution'][0],
+                'heating_1_pct': metrics['heating_distribution'][1],
+                'heating_2_pct': metrics['heating_distribution'][2],
+                'heating_3_pct': metrics['heating_distribution'][3],
+                'heating_4_pct': metrics['heating_distribution'][4],
+                'washer_delay_action_percentage': metrics['washer_delay_action_percentage'],
+                'dishwasher_delay_action_percentage': metrics['dishwasher_delay_action_percentage'],
+                'avg_washer_delay_hours': metrics['avg_washer_delay_hours'],
+                'avg_dishwasher_delay_hours': metrics['avg_dishwasher_delay_hours'],
+                'simultaneous_start_percentage': metrics['simultaneous_start_percentage'],
+                'dishwasher_before_washer_percentage': metrics['dishwasher_before_washer_percentage'],
+                'washer_optimal_timing_percentage': metrics['washer_optimal_timing_percentage'],
+                'dishwasher_optimal_timing_percentage': metrics['dishwasher_optimal_timing_percentage'],
+                'washer_peak_percentage': metrics['washer_peak_percentage'],
+                'dishwasher_peak_percentage': metrics['dishwasher_peak_percentage'],
+                'avg_washer_water_temp': metrics['avg_washer_water_temp'],
+                'avg_washer_cold_temp_difference': metrics['avg_washer_cold_temp_difference'],
+                'avg_dishwasher_water_temp': metrics['avg_dishwasher_water_temp'],
+                'avg_dishwasher_cold_temp_difference': metrics['avg_dishwasher_cold_temp_difference'],
+                'avg_day_of_year': metrics['avg_day_of_year'],
+                'min_day_of_year': metrics['min_day_of_year'],
+                'max_day_of_year': metrics['max_day_of_year'],
+                'vacation_days': metrics['vacation_days'],
+                'non_vacation_days': metrics['non_vacation_days'],
+                'total_days': metrics['total_days'],
+                'washer_missed_cycles': metrics['washer_missed_cycles'],
+                'dishwasher_missed_cycles': metrics['dishwasher_missed_cycles'],
+                'vacation_occurrences': metrics['vacation_occurrences'],
+                'avg_tank_temp_7h_before_return': np.mean(metrics['tank_temps_7h_before_return']) if metrics['tank_temps_7h_before_return'] else 0,
+                'avg_tank_temp_at_return': np.mean(metrics['tank_temps_at_return']) if metrics['tank_temps_at_return'] else 0,
+                'avg_tank_temp_at_vacation_start': np.mean(metrics['tank_temps_at_vacation_start_hour']) if metrics['tank_temps_at_vacation_start_hour'] else 0,
+                'avg_heating_preheating': np.mean(metrics['heating_levels_preheating']) if metrics['heating_levels_preheating'] else 0,
+                'avg_heating_rest_of_vacation': np.mean(metrics['heating_levels_rest_of_vacation']) if metrics['heating_levels_rest_of_vacation'] else 0,
+                'ns_avg_electrical_cost_per_day': metrics['ns_avg_electrical_cost_per_day'],
+                'ns_avg_total_daily_cost_all_days': metrics['ns_avg_total_daily_cost_all_days'],
+                'ns_offpeak_cost_percentage': metrics['ns_offpeak_cost_percentage'],
+                'ns_peak_cost_percentage': metrics['ns_peak_cost_percentage'],
+                'ns_heating_0_pct': metrics['ns_heating_distribution'][0],
+                'ns_heating_1_pct': metrics['ns_heating_distribution'][1],
+                'ns_heating_2_pct': metrics['ns_heating_distribution'][2],
+                'ns_heating_3_pct': metrics['ns_heating_distribution'][3],
+                'ns_heating_4_pct': metrics['ns_heating_distribution'][4],
+                'ns_avg_top_temperature': metrics['ns_avg_top_temperature'],
+                'ns_avg_bottom_temperature': metrics['ns_avg_bottom_temperature'],
+                'ns_avg_tank_temperature_non_vacation': metrics['ns_avg_tank_temperature_non_vacation'],
+                'ns_min_tank_temperature_vacation': metrics['ns_min_tank_temperature_vacation'],
+                'ns_cold_shower_percentage': metrics['ns_cold_shower_percentage'],
+                'ns_avg_shower_cold_temp_difference': metrics['ns_avg_shower_cold_temp_difference'],
+                'ns_total_showers': metrics['ns_total_showers'],
+                'ns_total_cold_showers': metrics['ns_total_cold_showers'],
+                'ns_washer_cold_start_percentage': metrics['ns_washer_cold_start_percentage'],
+                'ns_avg_washer_water_temp': metrics['ns_avg_washer_water_temp'],
+                'ns_avg_washer_cold_temp_difference': metrics['ns_avg_washer_cold_temp_difference'],
+                'ns_washer_optimal_timing_percentage': metrics['ns_washer_optimal_timing_percentage'],
+                'ns_washer_peak_percentage': metrics['ns_washer_peak_percentage'],
+                'ns_total_washer_starts': metrics['ns_total_washer_starts'],
+                'ns_dishwasher_cold_start_percentage': metrics['ns_dishwasher_cold_start_percentage'],
+                'ns_avg_dishwasher_water_temp': metrics['ns_avg_dishwasher_water_temp'],
+                'ns_avg_dishwasher_cold_temp_difference': metrics['ns_avg_dishwasher_cold_temp_difference'],
+                'ns_dishwasher_optimal_timing_percentage': metrics['ns_dishwasher_optimal_timing_percentage'],
+                'ns_dishwasher_peak_percentage': metrics['ns_dishwasher_peak_percentage'],
+                'ns_total_dishwasher_starts': metrics['ns_total_dishwasher_starts'],
+                'daily_cost_savings': metrics['ns_avg_total_daily_cost_all_days'] - metrics['avg_total_daily_cost_all_days'],
+                'daily_cost_savings_pct': ((metrics['ns_avg_total_daily_cost_all_days'] - metrics['avg_total_daily_cost_all_days']) / metrics['ns_avg_total_daily_cost_all_days'] * 100) if metrics['ns_avg_total_daily_cost_all_days'] > 0 else 0,
+                'projected_annual_savings': (metrics['ns_avg_total_daily_cost_all_days'] - metrics['avg_total_daily_cost_all_days']) * 365,
+            }
+
+            # Add histogram data
+            for hour in range(24):
+                csv_row[f'shower_person0_hour{hour:02d}'] = metrics['shower_person0_histogram'][hour]
+                csv_row[f'shower_person1_hour{hour:02d}'] = metrics['shower_person1_histogram'][hour]
+                csv_row[f'shower_person2_hour{hour:02d}'] = metrics['shower_person2_histogram'][hour]
+                csv_row[f'shower_person3_hour{hour:02d}'] = metrics['shower_person3_histogram'][hour]
+                csv_row[f'washer_load_transition_hour{hour:02d}'] = metrics['washer_load_transition_histogram'][hour]
+                csv_row[f'washer_start_hour{hour:02d}'] = metrics['washer_start_histogram'][hour]
+                csv_row[f'dishwasher_load_transition_hour{hour:02d}'] = metrics['dishwasher_load_transition_histogram'][hour]
+                csv_row[f'dishwasher_start_hour{hour:02d}'] = metrics['dishwasher_start_histogram'][hour]
+                csv_row[f'top_temp_hour{hour:02d}'] = metrics['top_temp_histogram'][hour]
+                csv_row[f'heating_action_hour{hour:02d}'] = metrics['heating_action_histogram'][hour]
+
+            self.csv_writer.writerow(csv_row)
+            self.csv_file.flush()
+        except Exception as e:
+            import traceback
+            print(f"\n[ERROR] CSV write failed at iteration {self.iteration}: {e}")
+            traceback.print_exc()
+            print(f"[ERROR] Problematic metrics keys: {list(metrics.keys())}")
+            # Don't re-raise - allow training to continue despite CSV failure
+
 
     def _on_training_end(self) -> None:
         """Called at the end of training."""
@@ -1390,9 +1903,33 @@ if __name__ == "__main__":
     
     if pretrained_model_path:
         print("Loading pretrained PPO model...")
-        model = PPO.load(pretrained_model_path, env=base_env, device='cpu')
-        # Override n_steps to match episode length (168 steps = 1 week)
-        model.n_steps = 168
+        # First load just to get the parameters
+        loaded_model = PPO.load(pretrained_model_path, env=base_env, device='cpu')
+        
+        # Create a new model with the correct n_steps
+        print("Creating new model with correct n_steps=192...")
+        policy_kwargs = dict(
+            net_arch=[dict(pi=[512, 256, 128, 64, 32], vf=[512, 256, 128, 64, 32])]
+        )
+        model = PPO(
+            MlpPolicy,
+            base_env,
+            policy_kwargs=policy_kwargs,
+            learning_rate=learning_rate,
+            n_steps=192,
+            batch_size=64,
+            n_epochs=10,
+            gamma=0.99,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            ent_coef=0.01,
+            verbose=0,
+            device='cpu'
+        )
+        
+        # Load the weights from the pretrained model
+        model.set_parameters(pretrained_model_path)
+        
         # Suppress SB3 verbose logger output
         model.verbose = 0
         model.set_logger(configure(folder=None, format_strings=[]))
@@ -1406,7 +1943,7 @@ if __name__ == "__main__":
             base_env,
             policy_kwargs=policy_kwargs,
             learning_rate=learning_rate,
-            n_steps=168,
+            n_steps=192,
             batch_size=64,
             n_epochs=10,
             gamma=0.99,
@@ -1422,7 +1959,7 @@ if __name__ == "__main__":
         num_iterations=num_iterations,
         short_report_interval=short_report,
         long_report_interval=long_report,
-        steps_per_iteration=168,
+        steps_per_iteration=192,
         checkpoint_interval=1000,
         thr_normal=thr_normal,
         thr_vacation=thr_vacation,
@@ -1433,9 +1970,13 @@ if __name__ == "__main__":
     
     print(f"Starting training for {num_iterations} iterations...")
     print(f"Short report every {short_report} iter, Long report every {long_report} iter")
-    print(f"Total training steps = {num_iterations * 168}")
+    # Use a large total_timesteps value and let the callback stop training when iteration >= num_iterations
+    # We can't predict how many repeats will happen, so we use a large buffer
+    total_timesteps = 10000000  # 10M timesteps to ensure we don't run out
+    print(f"Training until {num_iterations} iterations are completed (callback will stop training)")
+    print(f"Total timesteps budget: {total_timesteps}")
     print()
-    model.learn(total_timesteps=num_iterations*168, callback=callback)
+    model.learn(total_timesteps=total_timesteps, callback=callback)
     
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     if pretrained_model_path:

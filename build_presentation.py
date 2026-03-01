@@ -581,7 +581,7 @@ add_card(slide, Inches(6.8), Inches(1.4), Inches(6), Inches(2.6),
     "Training Configuration",
     [
         "Algorithm: PPO (Proximal Policy Optimization) via Stable-Baselines3",
-        "168 steps per iteration (1 week = 7 days × 24 hours)",
+        "192 steps per iteration (8 days × 24 hours)",
         "Learning rate: 0.0003 with warm-up scheduler",
         "  → Iter 0–99: LR/10, 100–199: ramp to LR×2, 200–299: ramp down to LR, 300+: constant",
         "Action space: MultiDiscrete [5, 8, 8] — heating × washer delay × dishwasher delay",
